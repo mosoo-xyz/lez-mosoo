@@ -1047,11 +1047,23 @@ pub fn blst_two_miller_loops(
     if err != BLST_ERROR::BLST_SUCCESS {
         return Err(MosooError::InvalidSignature);
     }
+    unsafe {
+        if blst::blst_p2_affine_is_inf(&sig_aff) || !blst::blst_p2_affine_in_g2(&sig_aff) {
+            return Err(MosooError::InvalidSignature);
+        }
+    }
 
     let mut pk_aff = blst::blst_p1_affine::default();
     let err = unsafe { blst::blst_p1_uncompress(&mut pk_aff, agg_pk_bytes.as_ptr()) };
     if err != BLST_ERROR::BLST_SUCCESS {
         return Err(MosooError::InvalidPublicKey(format!("{err:?}")));
+    }
+    unsafe {
+        if blst::blst_p1_affine_is_inf(&pk_aff) || !blst::blst_p1_affine_in_g1(&pk_aff) {
+            return Err(MosooError::InvalidPublicKey(
+                "aggregate public key is infinity or not in G1".into(),
+            ));
+        }
     }
 
     let mut msg_aff = blst::blst_p2_affine::default();
@@ -1060,6 +1072,13 @@ pub fn blst_two_miller_loops(
         return Err(MosooError::Internal(
             "failed to uncompress msg_g2 point".into(),
         ));
+    }
+    unsafe {
+        if blst::blst_p2_affine_is_inf(&msg_aff) || !blst::blst_p2_affine_in_g2(&msg_aff) {
+            return Err(MosooError::Internal(
+                "msg_g2 point is infinity or not in G2".into(),
+            ));
+        }
     }
 
     let mut ml1 = blst::blst_fp12::default();
@@ -1609,5 +1628,50 @@ mod tests {
         let mut bad_fork = valid_mainnet_cfg;
         bad_fork.gloas_fork_version = [0xde, 0xad, 0xbe, 0xef];
         assert!(!is_supported_chain_or_configured(1, Some(&bad_fork)));
+    }
+
+    #[test]
+    fn test_blst_two_miller_loops_rejects_infinity_signature() {
+        let ikm = [0x11u8; 32];
+        let sk = SecretKey::key_gen(&ikm, &[]).unwrap();
+        let pk_bytes = sk.sk_to_pk().to_bytes();
+        let msg_g2 = blst_hash_to_g2(b"mosoo_infinity_sig_test");
+
+        let mut inf_sig = [0u8; 96];
+        inf_sig[0] = 0xc0; // BLS12-381 compressed G2 point at infinity
+        let res = blst_two_miller_loops(&inf_sig, &pk_bytes, &msg_g2);
+        assert!(matches!(res, Err(MosooError::InvalidSignature)));
+    }
+
+    #[test]
+    fn test_blst_two_miller_loops_rejects_non_g2_cofactor_signature() {
+        let ikm = [0x22u8; 32];
+        let sk = SecretKey::key_gen(&ikm, &[]).unwrap();
+        let pk_bytes = sk.sk_to_pk().to_bytes();
+        let msg_g2 = blst_hash_to_g2(b"mosoo_cofactor_sig_test");
+
+        // Find a compressed point on E2(Fp2) that fails prime-order subgroup check (in_g2 == false).
+        let mut candidate = [0u8; 96];
+        let mut aff = blst::blst_p2_affine::default();
+        let mut found = false;
+        for v in 1u8..64u8 {
+            candidate.fill(0);
+            candidate[0] = 0x80; // compressed E2 point flag
+            candidate[47] = v;
+            candidate[95] = 1;
+            let err = unsafe { blst::blst_p2_uncompress(&mut aff, candidate.as_ptr()) };
+            if err == BLST_ERROR::BLST_SUCCESS
+                && unsafe {
+                    !blst::blst_p2_affine_is_inf(&aff) && !blst::blst_p2_affine_in_g2(&aff)
+                }
+            {
+                found = true;
+                break;
+            }
+        }
+        assert!(found, "failed to construct off-subgroup E2 test point");
+
+        let res = blst_two_miller_loops(&candidate, &pk_bytes, &msg_g2);
+        assert!(matches!(res, Err(MosooError::InvalidSignature)));
     }
 }
