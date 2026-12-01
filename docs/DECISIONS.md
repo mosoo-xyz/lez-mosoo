@@ -192,7 +192,7 @@ Ethereum Altair, Capella/Deneb, Electra/Fulu, and Gloas ePBS use distinct `Beaco
 Binding a nullifier to predicate thresholds lets an attacker replay the same event with a modified threshold (e.g. `AtLeast(1)` vs `AtLeast(2)`). Meanwhile, logging `lezRecipient` or plaintext amounts on Ethereum exposes deposit linkage.
 
 ### Decision & Known Boundaries
-- `derive_statement_id_v2` derives nullifiers strictly from `(chain_id, genesis_validators_root, source_instance_pda, subject_key, proof_type_tag, verified_value)` — completely invariant to the predicate evaluated.
+- `derive_statement_id_v2` derives nullifiers strictly from `(chain_id, genesis_validators_root, subject_key, proof_type_tag, verified_value)` — completely invariant to the predicate evaluated (while `VerifiedStatement` retains `source_instance_id` and `source_instance_pda` provenance metadata).
 - `PrivacyMode::Confidential` blinds `StatementAccount` data with explicit non-zero caller salt (`privacy_salt`), while `MosooLocker` v2 adds `depositShieldedETH` / `DepositCommitted` (without `lezRecipient`), a Depth-20 commitment Merkle tree, and `strictFixedDenominationMode`.
 - **Honest Boundary:** LEZ consumers currently verify shielded preimages and receipt proofs directly in Rust rather than inside an anonymous Groth16 circuit; hiding `tx_index`/`log_index` and Merkle paths behind zero-knowledge proofs on public LEZ remains future RFP-022 work.
 

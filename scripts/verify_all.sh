@@ -10,7 +10,7 @@ echo "[1/18] Checking entire workspace compilation..."
 cargo check --workspace
 
 echo ""
-echo "[2/18] Running all workspace Rust unit, integration & doc-tests (340 tests)..."
+echo "[2/18] Running all workspace Rust unit, integration & doc-tests (342 tests)..."
 cargo test --workspace
 
 echo ""
@@ -82,7 +82,7 @@ echo "[17/18] Verifying Mosoo's own live LEZ v0.3.1 deployment & PDAs (Co5EYuBR.
 "${PY}" scripts/verify-mosoo-lez.py --allow-offline
 
 echo ""
-echo "[18/18] Running Foundry Solidity EVM suite (contracts/test/, 31 tests)..."
+echo "[18/18] Running Foundry Solidity EVM suite (contracts/test/, 32 tests)..."
 FORGE_BIN=""
 if command -v forge &>/dev/null; then
     FORGE_BIN="$(command -v forge)"
@@ -91,10 +91,10 @@ elif [[ -x "${HOME}/.foundry/bin/forge" ]]; then
 fi
 if [[ -n "${FORGE_BIN}" ]]; then
     "${FORGE_BIN}" test -vvv
-    SUMMARY="  [SUCCESS] All 340 Rust + 31 Foundry = 371/371 checks passed!   "
+    SUMMARY="  [SUCCESS] All 342 Rust + 32 Foundry = 374/374 checks passed!   "
 else
-    echo "[!] Warning: Foundry (forge) not found; skipping 31 Solidity tests (run in CI)." >&2
-    SUMMARY="  [SUCCESS] All 340 Rust + Python checks passed (Foundry skipped)!  "
+    echo "[!] Warning: Foundry (forge) not found; skipping 32 Solidity tests (run in CI)." >&2
+    SUMMARY="  [SUCCESS] All 342 Rust + Python checks passed (Foundry skipped)!  "
 fi
 
 echo ""

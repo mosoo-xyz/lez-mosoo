@@ -7,7 +7,7 @@ Automated verification spans Rust workspace unit and integration tests, Solidity
 ## Quick Verification Commands
 
 ```powershell
-# Windows (runs cargo fmt, clippy -D warnings, all 340 Rust tests, and 31 Foundry tests)
+# Windows (runs cargo fmt, clippy -D warnings, all 342 Rust tests, and 32 Foundry tests)
 .\scripts\verify_all.ps1
 ```
 
@@ -35,13 +35,13 @@ py -3 scripts/testnet-two-way-bridge.py --mode simulated
 
 ---
 
-## Rust Workspace Test Inventory (340 Total)
+## Rust Workspace Test Inventory (342 Total)
 
-### Unit & Doc Tests (`162` unit + `3` doc = `165`)
+### Unit & Doc Tests (`164` unit + `3` doc = `167`)
 
 | Crate | Source Location | Unit | Doc | Primary Scope |
 | :--- | :--- | :---: | :---: | :--- |
-| `mosoo-core` | `mosoo-core/src/*.rs` | 56 | 1 | BLS12-381 split math, SSZ gindices, MPT proofs, `outbound_zk` ABI/witness checks, bounds & RLP checks, runtime signer auth, predicate engine, V2 IDs |
+| `mosoo-core` | `mosoo-core/src/*.rs` | 58 | 1 | BLS12-381 split math & infinity/G2-subgroup checks, SSZ gindices, MPT proofs, `outbound_zk` ABI/witness checks, bounds & RLP checks, runtime signer auth, predicate engine, V2 IDs |
 | `erc20-receiver` | `consumers/erc20-receiver/src/{lib,tests}.rs` | 42 | 1 | `claim_atomic`, ERC-20 deposit/transfer proofs, token allowlists, shielded claims, nullifier PDAs |
 | `ether-receiver` | `consumers/ether-receiver/src/{lib,tests}.rs` | 39 | 1 | `claim_ether_atomic`, `MethLedger`, shielded ETH claims, burn receipts, custody checks |
 | `mosoo-daemon` | `daemon/src/{main,tests}.rs` | 18 | 0 | Beacon API parsing, period-boundary sync fail-closed guards, jittered submission, private key isolation, health endpoints |
@@ -65,10 +65,10 @@ py -3 scripts/testnet-two-way-bridge.py --mode simulated
 
 ## Solidity, Live LEZ & Python Verifiers
 
-- **Foundry (`contracts/test/MosooLocker.t.sol` + `contracts/test/MosooZkBurnVerifier.t.sol`):** `31` unit and fuzz tests (`27` `MosooLockerTest` + `4` `MosooZkBurnVerifierTest`) covering EIP-712 cross-contract replay protection, EIP-2 low-`s` checks, `DepositCommitted` commitment tree insertion, strict fixed denominations, irreversible `productionCommissioned >= 2` quorum latch, `owner != guardian` invariants, non-zero rolling 24h withdrawal caps, 24h large-withdrawal queue (`>= 10 ETH`) + Guardian veto, 24h authority delay, 48h multisig/config/verifier timelocks, and RISC Zero `IRiscZeroVerifier` outbound burn journal + state-root lineage verification.
+- **Foundry (`contracts/test/MosooLocker.t.sol` + `contracts/test/MosooZkBurnVerifier.t.sol`):** `32` unit and fuzz tests (`27` `MosooLockerTest` + `5` `MosooZkBurnVerifierTest`) covering EIP-712 cross-contract replay protection, EIP-2 low-`s` checks, `DepositCommitted` commitment tree insertion, strict fixed denominations, irreversible `productionCommissioned >= 2` quorum latch, `owner != guardian` invariants, non-zero rolling 24h withdrawal caps, 24h large-withdrawal queue (`>= 10 ETH`) + Guardian veto, 24h authority delay, 48h multisig/config/verifier timelocks, and RISC Zero `IRiscZeroVerifier` outbound burn journal + state-root lineage verification.
 - **Evidence Integrity (`scripts/verify-evidence.py`):** Verifies SHA-256 hashes, deterministic `r0vm` / host witness artifacts, and sequencer run logs (`evidence/sequencer-harness-v04/run.tsv`).
 - **Evidence Mutation (`scripts/test-evidence-mutation.py`):** Runs `7` negative mutation cases against temporary manifest copies and confirms `verify-evidence.py` fails with the expected diagnostic error on every tampered input.
-- **Live LEZ v0.3.1 Verifier (`scripts/verify-mosoo-lez.py`):** Independently validates the live immutable `mosoo_lc` deployment (`Co5EYuBRRS21wiawBQRXjMyEBUbbzquZM6LmNHYYo7Fg`) across `30/30` RPC state and transaction checks (logged in `evidence/mosoo-testnet-v03/`).
+- **Live LEZ v0.3.1 Verifier (`scripts/verify-mosoo-lez.py`):** Independently validates the archived `mosoo_lc` deployment (`Co5EYuBRRS21wiawBQRXjMyEBUbbzquZM6LmNHYYo7Fg`) across `30/30` RPC state and transaction checks captured prior to the LEZ `v0.4.1` testnet reset, and `8/8` local/archival checks via `--allow-offline` (`evidence/mosoo-testnet-v03/`).
 - **LEZ v0.3 Guest Crate Compile Check (WSL / Linux with `riscv32` & Risc0 toolchain):**
   ```bash
   cargo check --manifest-path programs/mosoo-lez-v03/Cargo.toml
@@ -79,6 +79,6 @@ py -3 scripts/testnet-two-way-bridge.py --mode simulated
 
 ## Scope & Honest Test Boundaries
 
-- **Verified locally & in CI (`371/371` automated tests):** `340` Rust workspace tests + `31` Foundry tests (`27` `MosooLockerTest` + `4` `MosooZkBurnVerifierTest`; note that `MosooZkBurnVerifierTest` uses `MockRiscZeroVerifier` binding `(imageId, sha256(journal))` ahead of live `RiscZeroVerifierRouter` wiring).
-- **Verified live on public testnets (`v0.3.1` + Sepolia `v4`):** Immutable `mosoo_lc` on LEZ v0.3.1 (`Co5EYuBRRS21wiawBQRXjMyEBUbbzquZM6LmNHYYo7Fg`) and hardened EIP-170 commissioned `2-of-2` `MosooLocker` v4 on Sepolia (`0xF94eA0F9Ecbf5c0edB780F871552164ad68d14Cd`). See [`docs/DEPLOYMENTS.md`](DEPLOYMENTS.md).
-- **Not yet run against public network:** Live public LEZ `v0.4` deployment awaits upstream LEZ `v0.4` testnet availability; the `v0.4` target guest is verified today against offline sequencer harnesses and local unit/integration suites.
+- **Verified locally & in CI (`374/374` automated tests):** `342` Rust workspace tests + `32` Foundry tests (`27` `MosooLockerTest` + `5` `MosooZkBurnVerifierTest`; note that `MosooZkBurnVerifierTest` uses `MockRiscZeroVerifier` binding `(imageId, sha256(journal))` ahead of live `RiscZeroVerifierRouter` wiring).
+- **Verified live on public testnets (`v0.3.1` pre-reset archive + Sepolia `v4`):** Immutable `mosoo_lc` on LEZ v0.3.1 (`Co5EYuBRRS21wiawBQRXjMyEBUbbzquZM6LmNHYYo7Fg`, captured prior to `v0.4.1` testnet reset) and hardened EIP-170 commissioned `2-of-2` `MosooLocker` v4 on Sepolia (`0xF94eA0F9Ecbf5c0edB780F871552164ad68d14Cd`). See [`docs/DEPLOYMENTS.md`](DEPLOYMENTS.md).
+- **Not yet run against public network:** Upstream `logos-execution-zone` released `v0.4.0`/`v0.4.1` (`risc0 3.1.0`, `getZoneId`) and reset `testnet.lez.logos.co`; migrating guest dependencies to `risc0 3.1.0` and deploying onto `v0.4.1` awaits funded deployment, while the `v0.4` target guest is verified today against offline sequencer harnesses and local unit/integration suites.

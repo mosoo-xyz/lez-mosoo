@@ -59,7 +59,7 @@ lez-mosoo/
 │   ├── src/spel.rs            # SPEL program account/PDA schema helpers
 │   ├── src/types.rs           # Account schemas, HeaderRecord, InstanceAccount, TrustedBridgeConfig
 │   ├── src/error.rs           # Typed MosooError hierarchy (plus src/outbound_zk.rs for ABI & burn witness)
-│   └── tests/                 # 9 integration & adversarial test suites (174 tests)
+│   └── tests/                 # 9 integration & adversarial test suites (175 tests)
 │       ├── lez_v04_acceptance_tests.rs  # 4 offline LEZ v0.4-target conformance tests
 │       ├── adversarial_mutation_tests/  # 50 tests across 4 submodules
 │       ├── security_hardening_tests/    # 58 regression tests across 4 submodules
@@ -75,7 +75,7 @@ lez-mosoo/
 ├── contracts/                 # Ethereum escrow & settlement contracts
 │   ├── MosooLocker.sol        # EIP-170 hardened v4 live on Sepolia (0xF94eA0F9...); source adds ZK unlock (24,375 B)
 │   ├── MosooZkBurnVerifier.sol# Modular RISC Zero IRiscZeroVerifier outbound burn & root verifier (6,199 B)
-│   └── test/                  # 31/31 Foundry tests (MosooLocker.t.sol 27 + MosooZkBurnVerifier.t.sol 4)
+│   └── test/                  # 32/32 Foundry tests (MosooLocker.t.sol 27 + MosooZkBurnVerifier.t.sol 5)
 ├── vectors/                   # Live Ethereum Beacon Chain JSON fixtures (Sepolia Gloas, Hoodi Fulu)
 └── docs/                      # Architectural, deployment, migration, and security documentation
 ```

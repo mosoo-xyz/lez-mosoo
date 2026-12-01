@@ -13,13 +13,13 @@ It verifies 512-validator Ethereum sync-committee BLS12-381 aggregate signatures
 ## Current Status & Honest Boundaries
 
 ### Deployed & Verified
-- **LEZ v0.3.1 Program (`mosoo_lc`)**: Built from [`programs/mosoo-lez-v03/`](programs/mosoo-lez-v03/src/lib.rs) + [`mosoo-core/`](mosoo-core/), deployed immutably at `Co5EYuBRRS21wiawBQRXjMyEBUbbzquZM6LmNHYYo7Fg` (blocks `81142`–`81148`, ImageID `961a7e12973295f5d728443b4ee3aea6131c9de03111aba40e6751adae8503e0`) on `https://testnet.lez.logos.co`. Executed across 9 live transactions (`81154`–`81163`: `Init`, `Begin`, `Miller`, `Finish`, 3 `Attest` calls advancing PDA state to Mainnet slot `15,632,352` / execution block `#26,392,691`, and 2 on-chain refusals). Verified `30/30` live via [`scripts/verify-mosoo-lez.py`](scripts/verify-mosoo-lez.py) ([`evidence/mosoo-testnet-v03/`](evidence/mosoo-testnet-v03/README.md)).
+- **LEZ v0.3.1 Program (`mosoo_lc`)**: Built from [`programs/mosoo-lez-v03/`](programs/mosoo-lez-v03/src/lib.rs) + [`mosoo-core/`](mosoo-core/), deployed immutably at `Co5EYuBRRS21wiawBQRXjMyEBUbbzquZM6LmNHYYo7Fg` (blocks `81142`–`81148`, ImageID `961a7e12973295f5d728443b4ee3aea6131c9de03111aba40e6751adae8503e0`) on `https://testnet.lez.logos.co`. Executed across 9 live transactions (`81154`–`81163`: `Init`, `Begin`, `Miller`, `Finish`, 3 `Attest` calls advancing PDA state to Mainnet slot `15,632,352` / execution block `#26,392,691`, and 2 on-chain refusals). Verified `30/30` live prior to the LEZ `v0.4.1` testnet reset; archival manifest and local binaries verify `8/8` via [`scripts/verify-mosoo-lez.py --allow-offline`](scripts/verify-mosoo-lez.py) ([`evidence/mosoo-testnet-v03/`](evidence/mosoo-testnet-v03/README.md)).
 - **Sepolia `MosooLocker` v4 + Hardened Outbound ZK Source**: Commissioned EIP-170 v4 live on Sepolia at [`0xF94eA0F9Ecbf5c0edB780F871552164ad68d14Cd`](https://sepolia.etherscan.io/address/0xF94eA0F9Ecbf5c0edB780F871552164ad68d14Cd) (Block `12119389`, tx `0x2af69c9cc3c5eb68ade512f4f913e361f1b369d29cb8cf69657cb3e58b70959a`; `productionCommissioned = true` `2-of-2` latch, irreversible `shieldedDepositsOnly = true` & `strictFixedDenominationMode = true` post-commissioning, `legacyRoutesPermanentlyDisabled = true`, payload-bound large ETH/ERC-20 withdrawal 24h queue (`10,000 USDC/USDT`), `owner != guardian` & live revert guards verified; `DepositCommitted` and `UnlockedShieldedETH` roundtrip confirmed; earlier v3 `0x374B...`, v2 `0xEFEf...`, and v1 `0x7462...` preserved in `sepolia.json`). Current Solidity source also adds modular [`contracts/MosooZkBurnVerifier.sol`](contracts/MosooZkBurnVerifier.sol) (`6,199 B`) + `MosooLocker.unlockShieldedWithZkProof` (`24,375 B` EIP-170 runtime bytecode) for RISC Zero `IRiscZeroVerifier` proof-verified outbound unlocks.
-- **Local Test Suite**: `340` Rust workspace tests (`cargo test --workspace`) + `32` Foundry EVM tests (`27` `MosooLockerTest` + `5` `MosooZkBurnVerifierTest` via `forge test -vvv`) pass cleanly with `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets -- -D warnings`. Includes real Beacon/execution JSON vectors for Mainnet Fulu, Sepolia Gloas (`DepositCommitted`), and Hoodi Fulu (`530 -> 531` cross-period rotation) under [`vectors/`](vectors/).
+- **Local Test Suite**: `342` Rust workspace tests (`cargo test --workspace`) + `32` Foundry EVM tests (`27` `MosooLockerTest` + `5` `MosooZkBurnVerifierTest` via `forge test -vvv`) pass cleanly with `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets -- -D warnings`. Includes real Beacon/execution JSON vectors for Mainnet Fulu, Sepolia Gloas (`DepositCommitted`), and Hoodi Fulu (`530 -> 531` cross-period rotation) under [`vectors/`](vectors/).
 - **v0.4 Target Guest Binary**: Compiled `riscv32im-risc0-zkvm-elf` ELF (`632,100` bytes) archived at [`artifacts/v04-guest/mosoo-guest`](artifacts/v04-guest/mosoo-guest) (`SHA-256: 9f724da2...`).
 
 ### Limitations & Unimplemented Pieces
-- **Upstream LEZ Releases vs Public Testnet**: Upstream `logos-execution-zone` has published stable `v0.3.2` (`2026-10-29`) and pre-release `v0.4.0-rc3` (`2026-11-11`), while the public LEZ testnet RPC (`https://testnet.lez.logos.co`) currently runs `v0.3.1` (no live public `v0.4` RPC yet). All `v0.4` tests (`sequencer_e2e_tests`, `lez_v04_acceptance_tests`, [`evidence/sequencer-harness-v04/`](evidence/sequencer-harness-v04/run.tsv)) run against an offline `LezRuntimeAdapter` harness rather than a live `v0.4` RPC.
+- **Upstream LEZ Releases vs Public Testnet**: Upstream `logos-execution-zone` released `v0.4.0` (`2026-11-27`, `risc0 3.1.0`) and `v0.4.1` (`2026-11-30`, `getZoneId`, max `8` `PT_LOAD` segments / `4 MiB` memory), and `https://testnet.lez.logos.co` reset onto `v0.4.1` (pruning historical `v0.3.1` `Co5EYuBR...` state). Local workspace crates still build against `risc0-zkvm 1.0` (`programs/mosoo-lez-v03` pins `=3.0.5`), while `artifacts/v04-guest/mosoo-guest` (`632,100` B, `5` `PT_LOAD` segments / `0.46 MiB` memsz) already satisfies `v0.4.1` ELF limits; migrating guest dependencies to `risc0 3.1.0` and re-deploying onto live `v0.4.1` is the next milestone. All `v0.4` tests (`sequencer_e2e_tests`, `lez_v04_acceptance_tests`, [`evidence/sequencer-harness-v04/`](evidence/sequencer-harness-v04/run.tsv)) currently run against an offline `LezRuntimeAdapter` harness rather than a live `v0.4.1` deployment.
 - **Deployed `mosoo_lc` Binary Age**: Live immutable `Co5EYuBR...` (`mosoo_lc.bin`, `ImageID 961a7e12...`) was compiled prior to the final workspace hardening checks in [`mosoo-core/src/crypto.rs`](mosoo-core/src/crypto.rs) (`is_supported_chain_or_configured`), [`mosoo-core/src/types.rs`](mosoo-core/src/types.rs) (`is_trusted_shielded_locker` default recognition of Sepolia v2/v3/v4), and [`mosoo-core/src/inclusion.rs`](mosoo-core/src/inclusion.rs) (strict EIP-658 `status == [1u8]` & RLP bound caps). The updated binary has been recompiled and verified locally in `V03State` (`r0vm 3.0.5` cycles `Init=927,829`, `Begin=2,558,056`, `Miller=4,568,088`, `Finish=3,705,545`), while public LEZ `v0.3.1` redeployment + multi-period live rotations await testnet funding (`v0.3.1` dropped Piñata / `EfQhKQAk... = 0 LEZ` and the hosted `logos-co/lez-faucet` `claimd` endpoint `rog-devbox.tail957e2.ts.net:8443` fails DNS `NXDOMAIN`, leaving `1,106,702` lepta across local wallets vs `~101M` lepta needed for redeploy + lifecycle).
 - **RFP-021 vs RFP-022 Scope**: Mosoo targets inbound state attestation (RFP-021) and adds modular two-way bridge contracts (`contracts/MosooLocker.sol`, `contracts/MosooZkBurnVerifier.sol`, `mosoo-core/src/outbound_zk.rs`, `consumers/*`):
   - No on-LEZ Groth16 circuit hides `tx_index`/`log_index` or Merkle paths during LEZ inbound claims (`consumers/*` are verified via Rust workspace tests and Python simulation; no standalone consumer program is deployed on `testnet.lez.logos.co` yet).
@@ -60,7 +60,7 @@ For Gloas ePBS, `gindex 2856` commits to `block_hash`, so [`mosoo-core/src/verif
 Consumers verify Merkle-Patricia Trie proofs (`alloy-trie`) against an authenticated `HeaderRecord` and derive canonical V2 statement IDs ([`mosoo-core/src/predicate.rs`](mosoo-core/src/predicate.rs)):
 
 ```text
-statement_id = sha256("mosoo_statement_v2" || chain_id || genesis_validators_root || source_instance_pda || subject_key || proof_type_tag || verified_value)
+statement_id = sha256("mosoo_statement_v2" || chain_id || genesis_validators_root || subject_key || proof_type_tag || verified_value)
 ```
 
 - Predicate evaluation (`Equal`, `AtLeast`, `LessThan`, `And`, `Or`, `Not`) executes over the verified value inside the attestation, while `statement_id` depends only on the underlying state fact so attackers cannot vary predicate thresholds to replay a claim.
@@ -73,14 +73,14 @@ statement_id = sha256("mosoo_statement_v2" || chain_id || genesis_validators_roo
 ```bash
 git clone https://github.com/mosoo-xyz/lez-mosoo && cd lez-mosoo
 
-# Rust workspace (340 unit, integration & doc-tests)
+# Rust workspace (342 unit, integration & doc-tests)
 cargo test --workspace
 
 # Solidity vault & outbound ZK verifier tests (32 Foundry tests; requires foundry/solc)
 forge test -vvv
 
-# Verify Mosoo's live LEZ v0.3.1 deployment, 6 segments & Mainnet #26,392,691 PDAs (30 checks)
-python3 scripts/verify-mosoo-lez.py
+# Verify Mosoo's archival LEZ v0.3.1 artifacts & Mainnet #26,392,691 manifest (--allow-offline skips pruned post-reset RPC account)
+python3 scripts/verify-mosoo-lez.py --allow-offline
 
 # Verify offline sequencer harness & mutation suite
 python3 scripts/verify-evidence.py
