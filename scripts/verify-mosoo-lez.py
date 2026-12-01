@@ -108,7 +108,14 @@ def call_rpc(rpc_url: str, method: str, params: list):
 
 def get_shards(rpc_url: str, account_id: str) -> dict:
     res = call_rpc(rpc_url, "getAccount", [account_id])
-    return res.get("result", {}).get("data", {}).get("shards", {})
+    result = res.get("result")
+    if not isinstance(result, dict):
+        return {}
+    data = result.get("data")
+    if not isinstance(data, dict):
+        return {}
+    shards = data.get("shards")
+    return shards if isinstance(shards, dict) else {}
 
 
 def get_tx_block(rpc_url: str, tx_hash: str):
@@ -121,6 +128,8 @@ def get_tx_block(rpc_url: str, tx_hash: str):
 
 def get_block_timestamp_ms(rpc_url: str, block_id: int) -> int:
     b64 = call_rpc(rpc_url, "getBlock", [block_id]).get("result")
+    if not isinstance(b64, str):
+        return -1
     raw = base64.b64decode(b64)
     return struct.unpack_from("<q", raw, 72)[0]
 
@@ -247,6 +256,48 @@ def main():
 
     print("\n--- [3/5] On-Chain ProgramHeader & 6-Segment Linked Chain ---")
     hdr_shard = bytes(get_shards(args.rpc, prog_id).get(LOADER_B58, []))
+    if not hdr_shard:
+        # Handle public testnet resets/upgrades cleanly when historical v0.3.1 state is no longer on-chain.
+        tsv_lines = [ln for ln in tsv_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        tsv_rows = [ln.split("\t") for ln in tsv_lines[1:]]
+        report(
+            len(tsv_rows) == len(life["steps"]) == 9,
+            f"Archival run.tsv rows ({len(tsv_rows)}) == lifecycle_manifest steps ({len(life['steps'])})",
+        )
+        fee_sum = sum(
+            step["fee_paid_lepta"]
+            for step in life["steps"]
+            if step["pre_balance_lepta"] - step["post_balance_lepta"] == step["fee_paid_lepta"]
+        )
+        report(
+            fee_sum == life["total_fee_paid_lepta"],
+            f"Archival lifecycle fee sum verified ({fee_sum:,} lepta)",
+        )
+        prog_bytes = b58decode(prog_id)
+        inst_id = bytes.fromhex(life["instance_id_hex"])
+        job_id = bytes.fromhex(life["job_id_hex"])
+        report(
+            derive_pda(prog_bytes, inst_id) == life["instance_pda"]
+            and derive_pda(prog_bytes, hashlib.sha256(b"mosoo_hdr" + inst_id + struct.pack("<Q", life["bootstrap_slot"])).digest()) == life["init_header_pda"]
+            and derive_pda(prog_bytes, hashlib.sha256(b"mosoo_hdr" + inst_id + struct.pack("<Q", life["finalized_slot"])).digest()) == life["finalized_header_pda"]
+            and derive_pda(prog_bytes, hashlib.sha256(b"mosoo_job" + inst_id + job_id).digest()) == life["job_pda"],
+            "Archival LEE v0.2 PDA derivations match manifest",
+        )
+        if args.allow_offline:
+            print(
+                f"  [SKIP-OFFLINE] Historical v0.3.1 program {prog_id} absent on {args.rpc} "
+                f"(height={fee_state.get('height')}; chain reset/upgraded). Local artifact & archive checks passed."
+            )
+            print("\n" + "=" * 82)
+            print(f"MOSOO ARCHIVE VERIFICATION: {ok_count} PASSED, {fail_count} FAILED")
+            print("=" * 82)
+            sys.exit(1 if fail_count > 0 else 0)
+        report(False, f"ProgramHeader {prog_id} not found on {args.rpc} (network reset; pass --allow-offline for archive checks)")
+        print("\n" + "=" * 82)
+        print(f"MOSOO LIVE VERIFICATION: {ok_count} PASSED, {fail_count} FAILED")
+        print("=" * 82)
+        sys.exit(1)
+
     segs = sorted(dep["segments"], key=lambda s: s["index"])
     hdr_ok = (
         len(hdr_shard) == 65

@@ -16,8 +16,44 @@ B58_CHARS = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 DEFAULT_SEQUENCER = "https://testnet.lez.logos.co"
 PINATA_ACCOUNT = "EfQhKQAkX2FJiwNii2WFQsGndjvF1Mzd7RuVe7QdPLw7"
 FEE_PROGRAM = "2TsGdKDWTY92X4vSBZzjzemZpThhyqNEdZJj3xBrQ9AZ"
+PUBLIC_ACCOUNT_ID_PREFIX = b"/LEE/v0.3/AccountId/Public/\x00\x00\x00\x00\x00"
+
+# secp256k1 curve parameters for LEE/NSSA PublicKey::new_from_private_key (x-only pubkey)
+_SECP_P = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F
+_SECP_N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
+_SECP_GX = 0x79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798
+_SECP_GY = 0x483ADA7726A3C4655DA4FBFC0E1108A8FD17B448A68554199C47D08FFB10D4B8
 
 ctx = ssl.create_default_context()
+
+
+def _point_add(p1, p2):
+    if p1 is None:
+        return p2
+    if p2 is None:
+        return p1
+    x1, y1 = p1
+    x2, y2 = p2
+    if x1 == x2 and y1 != y2:
+        return None
+    if x1 == x2:
+        lam = (3 * x1 * x1 * pow(2 * y1, _SECP_P - 2, _SECP_P)) % _SECP_P
+    else:
+        lam = ((y2 - y1) * pow((x2 - x1) % _SECP_P, _SECP_P - 2, _SECP_P)) % _SECP_P
+    x3 = (lam * lam - x1 - x2) % _SECP_P
+    y3 = (lam * (x1 - x3) - y1) % _SECP_P
+    return (x3, y3)
+
+
+def _scalar_mult_g(k: int):
+    res = None
+    addend = (_SECP_GX, _SECP_GY)
+    while k:
+        if k & 1:
+            res = _point_add(res, addend)
+        addend = _point_add(addend, addend)
+        k >>= 1
+    return res
 def b58encode(b: bytes) -> str:
     n = int.from_bytes(b, "big")
     chars = []
@@ -53,17 +89,24 @@ def rpc_call(url: str, method: str, params: list):
         return json.loads(res.read().decode("utf-8"))
 
 def cmd_new(args):
-    privkey = secrets.token_bytes(32)
-    pubkey = hashlib.sha256(privkey).digest()
-    account_id = b58encode(pubkey)
+    while True:
+        priv_int = int.from_bytes(secrets.token_bytes(32), "big")
+        if 1 <= priv_int < _SECP_N:
+            break
+    privkey = priv_int.to_bytes(32, "big")
+    pub_x, _ = _scalar_mult_g(priv_int)
+    x_only_pubkey = pub_x.to_bytes(32, "big")
+    raw_account_id = hashlib.sha256(PUBLIC_ACCOUNT_ID_PREFIX + x_only_pubkey).digest()
+    account_id = b58encode(raw_account_id)
     print("=" * 60)
-    print("New LEZ Testnet Account Created (Mosoo Keypair)")
+    print("New LEZ Public Account Created (secp256k1 / LEE AccountId)")
     print("=" * 60)
     print(f"Account ID (Base58) : {account_id}")
     print(f"Public Address      : Public/{account_id}")
+    print(f"X-Only Pubkey (hex) : {x_only_pubkey.hex()}")
     print(f"Private Key (hex)   : {privkey.hex()}")
     print("=" * 60)
-    print("Save your private key safely. You can query its balance anytime with:")
+    print("Save your private key safely. Query its balance anytime with:")
     print(f"  py scripts/lez-wallet.py balance {account_id}")
 
 def cmd_balance(args):
@@ -72,7 +115,7 @@ def cmd_balance(args):
     if "error" in res:
         print(f"RPC Error querying balance for {acc}: {res['error']}")
         return
-    bal = res.get("result", 0)
+    bal = res.get("result") or 0
     print(f"Account: Public/{acc}")
     print(f"Live Testnet Balance: {bal} LEZ")
 
@@ -89,7 +132,7 @@ def cmd_faucet_status(args):
         print(f"Base Storage Fee           : {f.get('base_fee_stor')}")
         print(f"Single-Tx Max Execution Gas: {f.get('max_gas_exec')} (10M Gas Cap)")
     pinata_bal = rpc_call(args.rpc, "getAccountBalance", [PINATA_ACCOUNT])
-    bal = pinata_bal.get("result", 0)
+    bal = pinata_bal.get("result") or 0
     print(f"Piñata Pool Account (Base58): {PINATA_ACCOUNT}")
     print(f"Piñata Pool Balance        : {bal} LEZ")
     if bal == 0:
