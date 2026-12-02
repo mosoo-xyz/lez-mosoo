@@ -412,8 +412,10 @@ def rpc_call(url: str, method: str, params):
     )
     with urllib.request.urlopen(req, timeout=30, context=TLS_CTX) as r:
         resp = json.loads(r.read().decode("utf-8"))
-    if resp.get("error"):
+    if resp.get("error") is not None:
         raise RuntimeError(f"RPC {method} error on {url}: {resp['error']}")
+    if "result" not in resp or resp["result"] is None:
+        raise RuntimeError(f"RPC {method} returned null/empty result on {url}")
     return resp["result"]
 
 
@@ -463,6 +465,7 @@ def fetch_mainnet():
     active_el = None
     usdc_proof = None
     weth_proof = None
+    receipts = None
     usdc_impl_slot = "0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc"
     for candidate_el in MAINNET_ELS:
         try:
@@ -477,17 +480,17 @@ def fetch_mainnet():
                 "eth_getProof",
                 [WETH_MAINNET, ["0x" + "00" * 32], hex(blk_num)],
             )
+            receipts = rpc_call(candidate_el, "eth_getBlockReceipts", [hex(blk_num)])
             active_el = candidate_el
             break
         except Exception:
             continue
-    assert el_blk is not None and active_el is not None, "All Mainnet RPCs failed proof fetch"
+    assert el_blk is not None and active_el is not None and receipts is not None, "All Mainnet RPCs failed proof/receipt fetch"
     header_rlp = encode_block_header_rlp(el_blk)
     assert el_blk["stateRoot"] == fin_exec["state_root"]
     assert el_blk["receiptsRoot"] == fin_exec["receipts_root"]
 
-    # Fetch block receipts, verify full MPT receiptsRoot, extract real ERC-20 Transfer log proof
-    receipts = rpc_call(active_el, "eth_getBlockReceipts", [hex(blk_num)])
+    # Verify full MPT receiptsRoot and extract real ERC-20 Transfer log proof
     items = [(to_nibbles(rlp_int(int(r["transactionIndex"], 16))), encode_receipt(r)) for r in receipts]
 
     selected_receipt = None

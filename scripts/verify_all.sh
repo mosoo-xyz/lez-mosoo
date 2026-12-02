@@ -10,7 +10,7 @@ echo "[1/18] Checking entire workspace compilation..."
 cargo check --workspace
 
 echo ""
-echo "[2/18] Running all workspace Rust unit, integration & doc-tests (342 tests)..."
+echo "[2/18] Running all workspace Rust unit, integration & doc-tests (350 tests)..."
 cargo test --workspace
 
 echo ""
@@ -22,7 +22,7 @@ echo "[4/18] Running Adversarial & Mutation Test Suite (50 tests, 42 attack vect
 cargo test --test adversarial_mutation_tests
 
 echo ""
-echo "[5/18] Running Security Hardening & Boundary Suite (58 tests)..."
+echo "[5/18] Running Security Hardening & Boundary Suite (60 tests)..."
 cargo test --test security_hardening_tests
 
 echo ""
@@ -42,7 +42,7 @@ echo "[9/18] Running Real Ethereum Beacon Chain Vector Tests (4 tests)..."
 cargo test --test real_chain_vectors_tests
 
 echo ""
-echo "[10/18] Running Daemon Operational Tests (18 tests)..."
+echo "[10/18] Running Daemon Operational Tests (19 tests)..."
 cargo test -p mosoo-daemon
 
 echo ""
@@ -74,7 +74,7 @@ fi
 "${PY}" scripts/verify-evidence.py
 
 echo ""
-echo "[16/18] Running Python subprocess evidence tamper-detection suite (7 mutations)..."
+echo "[16/18] Running Python subprocess evidence tamper-detection suite (8 mutations)..."
 "${PY}" scripts/test-evidence-mutation.py
 
 echo ""
@@ -82,7 +82,7 @@ echo "[17/18] Verifying Mosoo's own live LEZ v0.3.1 deployment & PDAs (Co5EYuBR.
 "${PY}" scripts/verify-mosoo-lez.py --allow-offline
 
 echo ""
-echo "[18/18] Running Foundry Solidity EVM suite (contracts/test/, 32 tests)..."
+echo "[18/18] Running Foundry Solidity EVM suite (contracts/test/, 35 tests)..."
 FORGE_BIN=""
 if command -v forge &>/dev/null; then
     FORGE_BIN="$(command -v forge)"
@@ -91,10 +91,10 @@ elif [[ -x "${HOME}/.foundry/bin/forge" ]]; then
 fi
 if [[ -n "${FORGE_BIN}" ]]; then
     "${FORGE_BIN}" test -vvv
-    SUMMARY="  [SUCCESS] All 342 Rust + 32 Foundry = 374/374 checks passed!   "
+    SUMMARY="  [SUCCESS] All 350 Rust + 35 Foundry = 385/385 checks passed!   "
 else
-    echo "[!] Warning: Foundry (forge) not found; skipping 32 Solidity tests (run in CI)." >&2
-    SUMMARY="  [SUCCESS] All 342 Rust + Python checks passed (Foundry skipped)!  "
+    echo "[!] Warning: Foundry (forge) not found; skipping 35 Solidity tests (run in CI)." >&2
+    SUMMARY="  [SUCCESS] All 350 Rust + Python checks passed (Foundry skipped)!  "
 fi
 
 echo ""

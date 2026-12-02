@@ -11,7 +11,12 @@ echo "=================================================="
 if command -v docker >/dev/null 2>&1; then
     echo "[+] Using Docker container build for 100% byte-for-byte reproducibility..."
     docker build -t mosoo-guest-builder -f docker/Dockerfile.guest .
-    docker run --rm mosoo-guest-builder
+    mkdir -p target/riscv32im-risc0-zkvm-elf/release
+    CID="$(docker create mosoo-guest-builder)"
+    docker cp "${CID}:/out/mosoo-guest" target/riscv32im-risc0-zkvm-elf/release/mosoo-guest
+    docker cp "${CID}:/out/mosoo-guest.sha256" target/riscv32im-risc0-zkvm-elf/release/mosoo-guest.sha256
+    docker rm "${CID}" >/dev/null
+    cat target/riscv32im-risc0-zkvm-elf/release/mosoo-guest.sha256
 else
     echo "[!] Docker not detected. Attempting host-based build with cargo-risczero..."
     if ! command -v cargo-risczero >/dev/null 2>&1; then

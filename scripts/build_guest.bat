@@ -9,7 +9,13 @@ where docker >nul 2>nul
 if %ERRORLEVEL% equ 0 (
     echo [+] Using Docker container build for 100%% byte-for-byte reproducibility...
     docker build -t mosoo-guest-builder -f docker/Dockerfile.guest .
-    docker run --rm mosoo-guest-builder
+    if not exist target\riscv32im-risc0-zkvm-elf\release mkdir target\riscv32im-risc0-zkvm-elf\release
+    for /f "delims=" %%I in ('docker create mosoo-guest-builder') do (
+        docker cp "%%I:/out/mosoo-guest" target\riscv32im-risc0-zkvm-elf\release\mosoo-guest
+        docker cp "%%I:/out/mosoo-guest.sha256" target\riscv32im-risc0-zkvm-elf\release\mosoo-guest.sha256
+        docker rm "%%I" >nul
+    )
+    type target\riscv32im-risc0-zkvm-elf\release\mosoo-guest.sha256
     goto done
 )
 

@@ -169,9 +169,13 @@ def main():
     if args.mode == "live":
         try:
             fee_resp = call_rpc(args.rpc, "getFeeState", [])
-            if "result" in fee_resp:
-                height = fee_resp["result"].get("height", 0)
-                max_gas = fee_resp["result"].get("max_gas_exec", 0)
+            if fee_resp.get("error") is not None:
+                print(f"  [-] Fatal: Live sequencer returned RPC error: {fee_resp['error']}")
+                sys.exit(1)
+            fee_result = fee_resp.get("result")
+            if isinstance(fee_result, dict):
+                height = fee_result.get("height", 0)
+                max_gas = fee_result.get("max_gas_exec", 0)
                 print(f"  [+] Connected to live LEZ Sequencer node at block height: {height}")
                 print(f"  [+] Sequencer Gas Cap: {max_gas} (Strictly 10,000,000 gas limit)")
                 if max_gas > GAS_CAP:
@@ -188,20 +192,21 @@ def main():
         if eth_rpc:
             try:
                 eth_resp = call_rpc(eth_rpc, "eth_blockNumber", [])
-                if "result" in eth_resp:
-                    eth_height = int(eth_resp["result"], 16)
-                    print(f"  [+] Connected to live Ethereum RPC at block height: {eth_height}")
-                else:
+                if eth_resp.get("error") is not None or not isinstance(eth_resp.get("result"), str):
                     print(f"  [-] Fatal: Ethereum RPC returned unexpected payload: {eth_resp}")
                     sys.exit(1)
+                eth_height = int(eth_resp["result"], 16)
+                print(f"  [+] Connected to live Ethereum RPC at block height: {eth_height}")
 
                 chain_resp = call_rpc(eth_rpc, "eth_chainId", [])
-                if "result" in chain_resp:
-                    rpc_chain_id = int(chain_resp["result"], 16)
-                    print(f"  [+] Live Ethereum RPC Chain ID: {rpc_chain_id}")
-                    if args.chain_id != rpc_chain_id:
-                        print(f"  [-] Fatal: Specified --chain-id ({args.chain_id}) does not match RPC ({rpc_chain_id})")
-                        sys.exit(1)
+                if chain_resp.get("error") is not None or not isinstance(chain_resp.get("result"), str):
+                    print(f"  [-] Fatal: Ethereum RPC returned unexpected eth_chainId payload: {chain_resp}")
+                    sys.exit(1)
+                rpc_chain_id = int(chain_resp["result"], 16)
+                print(f"  [+] Live Ethereum RPC Chain ID: {rpc_chain_id}")
+                if args.chain_id != rpc_chain_id:
+                    print(f"  [-] Fatal: Specified --chain-id ({args.chain_id}) does not match RPC ({rpc_chain_id})")
+                    sys.exit(1)
             except Exception as e:
                 print(f"  [-] Fatal: Failed connecting to Ethereum RPC at {eth_rpc}: {e}")
                 sys.exit(1)
@@ -256,7 +261,8 @@ def main():
             # Helper for raw eth_call
             def contract_call(selector_hex: str) -> str:
                 res = call_rpc(eth_rpc, "eth_call", [{"to": f"0x{locker_address.hex()}", "data": selector_hex}, "latest"])
-                return res.get("result", "")
+                val = res.get("result")
+                return val if isinstance(val, str) else ""
 
             # 3. Query Live Contract State Variables
             owner_raw = contract_call("0x8da5cb5b")
@@ -296,6 +302,32 @@ def main():
         except Exception as e:
             print(f"  [-] Fatal: Failed querying contract on-chain state: {e}")
             sys.exit(1)
+
+    def resolve_erc20_metadata(token_addr: str, explicit_decimals):
+        decs = explicit_decimals
+        sym = "ERC20"
+        if decs is None and eth_rpc:
+            try:
+                dec_res = call_rpc(eth_rpc, "eth_call", [{"to": token_addr, "data": "0x313ce567"}, "latest"]).get("result")
+                if isinstance(dec_res, str) and len(dec_res) >= 66:
+                    decs = int(dec_res, 16)
+            except Exception:
+                pass
+        if eth_rpc:
+            try:
+                sym_res = call_rpc(eth_rpc, "eth_call", [{"to": token_addr, "data": "0x95d89b41"}, "latest"]).get("result")
+                if isinstance(sym_res, str) and len(sym_res) >= 130:
+                    sb = bytes.fromhex(sym_res[2:])
+                    slen = int.from_bytes(sb[32:64], "big")
+                    sstr = sb[64:64 + slen].decode("utf-8", errors="ignore").strip()
+                    if sstr:
+                        sym = sstr
+            except Exception:
+                pass
+        if decs is None:
+            print("      [!] Warning: ERC-20 decimals() query failed; displaying raw base units (no synthetic 18-decimal assumption)")
+            decs = 0
+        return decs, sym
 
     eth_depositor = b"\x22" * 20
     alice_lez = b"\xaa" * 32
@@ -354,11 +386,14 @@ def main():
                         else:
                             deposit_is_erc20 = True
                             deposit_token_contract = tok_addr
-                            deposit_token_symbol = args.token_decimals and "ERC20" or "ERC20"
-                            deposit_token_decimals = args.token_decimals if args.token_decimals is not None else 18
+                            deposit_token_decimals, deposit_token_symbol = resolve_erc20_metadata(
+                                tok_addr, args.token_decimals
+                            )
                         deposit_amount = deposit_raw_units / (10 ** deposit_token_decimals)
                         found_event = True
                         print(f"  [+] Live On-Chain DepositCommitted (RFP-022 Shielded) Log Verified from Tx: {deposit_tx_to_verify}")
+                        if deposit_is_erc20:
+                            print(f"      * Token Address : {deposit_token_contract} (Symbol: {deposit_token_symbol}, Decimals: {deposit_token_decimals})")
                         break
                     elif topics[0].lower() == topic_deposit_eth.lower():
                         if len(topics) < 4:
@@ -394,35 +429,10 @@ def main():
                         deposit_raw_units = int(data_hex[:64], 16)
                         deposit_nonce = int(data_hex[64:128], 16)
 
-                        # Query token decimals() (0x313ce567) and symbol() (0x95d89b41) via eth_call
-                        deposit_token_decimals = args.token_decimals
-                        deposit_token_symbol = "ERC20"
-                        if deposit_token_decimals is None and eth_rpc:
-                            try:
-                                dec_res = call_rpc(eth_rpc, "eth_call", [{"to": deposit_token_contract, "data": "0x313ce567"}, "latest"]).get("result", "")
-                                if len(dec_res) >= 66:
-                                    deposit_token_decimals = int(dec_res, 16)
-                            except Exception:
-                                pass
-
-                        if eth_rpc:
-                            try:
-                                sym_res = call_rpc(eth_rpc, "eth_call", [{"to": deposit_token_contract, "data": "0x95d89b41"}, "latest"]).get("result", "")
-                                if len(sym_res) >= 130:
-                                    sb = bytes.fromhex(sym_res[2:])
-                                    slen = int.from_bytes(sb[32:64], "big")
-                                    sstr = sb[64:64+slen].decode("utf-8", errors="ignore").strip()
-                                    if sstr:
-                                        deposit_token_symbol = sstr
-                            except Exception:
-                                pass
-
-                        if deposit_token_decimals is None:
-                            print(f"      [!] Warning: ERC-20 decimals() query failed; displaying raw base units (no synthetic 18-decimal assumption)")
-                            deposit_token_decimals = 0
-                            deposit_amount = deposit_raw_units
-                        else:
-                            deposit_amount = deposit_raw_units / (10 ** deposit_token_decimals)
+                        deposit_token_decimals, deposit_token_symbol = resolve_erc20_metadata(
+                            deposit_token_contract, args.token_decimals
+                        )
+                        deposit_amount = deposit_raw_units / (10 ** deposit_token_decimals)
                         found_event = True
                         print(f"  [+] Live On-Chain DepositERC20 Log Verified from Tx: {deposit_tx_to_verify}")
                         print(f"      * Token Address : {deposit_token_contract} (Symbol: {deposit_token_symbol}, Decimals: {deposit_token_decimals})")

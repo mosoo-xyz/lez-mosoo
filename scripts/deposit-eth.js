@@ -17,14 +17,61 @@ const SEPOLIA_RPCS = [
   'https://1rpc.io/sepolia'
 ];
 
-const LOCKER_ADDRESS = '0xEFEf6dA5f8690D6C1cE8EA83c19DFD72DE621B1b';
+const CANONICAL_SEPOLIA_V4 = '0xF94eA0F9Ecbf5c0edB780F871552164ad68d14Cd';
+const B58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
+
+function resolveDefaultLocker() {
+  try {
+    const depPath = path.join(__dirname, '..', 'contracts', 'deployments', 'sepolia.json');
+    if (fs.existsSync(depPath)) {
+      const data = JSON.parse(fs.readFileSync(depPath, 'utf8'));
+      if (data && typeof data.address === 'string' && /^0x[0-9a-fA-F]{40}$/.test(data.address)) {
+        return data.address;
+      }
+    }
+  } catch (_) {}
+  return CANONICAL_SEPOLIA_V4;
+}
+
+function decodeBase58ToBytes32(str) {
+  let n = 0n;
+  for (const ch of str) {
+    const idx = B58_ALPHABET.indexOf(ch);
+    if (idx === -1) {
+      throw new Error(`Invalid Base58 character '${ch}' in recipient`);
+    }
+    n = n * 58n + BigInt(idx);
+  }
+  const bytes = new Uint8Array(32);
+  for (let i = 31; i >= 0; i--) {
+    bytes[i] = Number(n & 0xffn);
+    n >>= 8n;
+  }
+  if (n !== 0n) {
+    throw new Error('Base58 account ID exceeds 32 bytes');
+  }
+  return ethers.hexlify(bytes);
+}
+
+function formatBytes32Recipient(input) {
+  const clean = input.trim().replace(/^Public\//, '');
+  if (/^(0x|0X)?[0-9a-fA-F]{64}$/.test(clean)) {
+    return '0x' + clean.replace(/^0[xX]/, '').toLowerCase();
+  }
+  if (/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(clean)) {
+    return decodeBase58ToBytes32(clean);
+  }
+  throw new Error(`Invalid LEZ recipient (expected 32-byte hex or Base58 AccountId): ${input}`);
+}
 
 function parseArgs() {
   const args = process.argv.slice(2);
   const options = {
     amount: '0.01',
     privateKey: process.env.DEPLOYER_PRIVATE_KEY || process.env.PRIVATE_KEY || null,
+    locker: resolveDefaultLocker(),
     recipient: null,
+    commitment: null,
     rpc: null
   };
 
@@ -33,27 +80,26 @@ function parseArgs() {
       options.privateKey = args[++i];
     } else if (args[i] === '--amount' && args[i + 1]) {
       options.amount = args[++i];
+    } else if (args[i] === '--locker' && args[i + 1]) {
+      options.locker = args[++i];
     } else if (args[i] === '--recipient' && args[i + 1]) {
       options.recipient = args[++i];
+    } else if (args[i] === '--commitment' && args[i + 1]) {
+      options.commitment = args[++i];
     } else if (args[i] === '--rpc' && args[i + 1]) {
       options.rpc = args[++i];
     }
   }
 
-  // Fallback to local wallet.json recipient if not provided
-  if (!options.recipient) {
+  // Fallback to local wallet.json recipient if neither commitment nor recipient was supplied
+  if (!options.commitment && !options.recipient) {
     const walletPath = path.join(__dirname, 'wallet.json');
     if (fs.existsSync(walletPath)) {
       try {
         const wData = JSON.parse(fs.readFileSync(walletPath, 'utf8'));
-        options.recipient = wData.publicKeyHex;
+        options.recipient = wData.accountId || wData.publicKeyHex || null;
       } catch (_) {}
     }
-  }
-
-  if (!options.recipient) {
-    // Default fallback canonical testnet recipient
-    options.recipient = '0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
   }
 
   return options;
@@ -77,22 +123,29 @@ async function getProvider(explicitRpc) {
 
 async function main() {
   const options = parseArgs();
+  const mode = options.commitment ? 'shielded (depositShieldedETH)' : 'legacy (depositETH)';
 
   console.log('='.repeat(75));
   console.log('MOSOO ETH TO LEZ ON-CHAIN DEPOSIT TOOL (SEPOLIA)');
   console.log('='.repeat(75));
-  console.log(`MosooLocker Contract : ${LOCKER_ADDRESS}`);
+  console.log(`MosooLocker Contract : ${options.locker}`);
+  console.log(`Deposit Mode         : ${mode}`);
   console.log(`Deposit Amount       : ${options.amount} ETH`);
-  console.log(`Target LEZ Recipient : ${options.recipient}`);
+  console.log(`Target               : ${options.commitment || options.recipient || '(not provided)'}`);
 
   if (!options.privateKey) {
     console.log('\n[!] Notice: No private key provided.');
-    console.log('To execute this live on-chain, run:');
-    console.log('  node scripts/deposit-eth.js --private-key <YOUR_SEPOLIA_PRIVATE_KEY> --amount ' + options.amount);
-    console.log('or:');
-    console.log('  $env:DEPLOYER_PRIVATE_KEY="<YOUR_KEY>"; node scripts/deposit-eth.js');
+    console.log('To execute a shielded v4 deposit on Sepolia:');
+    console.log('  node scripts/deposit-eth.js --private-key <KEY> --amount ' + options.amount + ' --commitment <0x64HEX>');
+    console.log('or for a non-shielded locker with an explicit LEZ account:');
+    console.log('  node scripts/deposit-eth.js --private-key <KEY> --amount ' + options.amount + ' --recipient <HEX_OR_BASE58>');
     console.log('='.repeat(75));
     process.exit(0);
+  }
+
+  if (!options.commitment && !options.recipient) {
+    console.error('[-] Error: Pass --commitment <0x...> (for shielded v4) or explicit --recipient <HEX_OR_BASE58>.');
+    process.exit(1);
   }
 
   let rawKey = options.privateKey.trim();
@@ -112,21 +165,20 @@ async function main() {
     process.exit(1);
   }
 
-  // Format recipient to bytes32
-  let recipientBytes32 = options.recipient;
-  if (!recipientBytes32.startsWith('0x')) recipientBytes32 = '0x' + recipientBytes32;
-  recipientBytes32 = ethers.zeroPadValue(recipientBytes32, 32);
-
   const abi = [
+    'function depositShieldedETH(bytes32 commitment) external payable returns (uint64 nonce, uint32 leafIndex)',
     'function depositETH(bytes32 lezRecipient) external payable returns (uint64 nonce)',
     'function totalLockedETH() external view returns (uint256)',
+    'event DepositCommitted(bytes32 indexed commitment, address indexed token, uint256 amount, uint32 indexed leafIndex, bytes32 newRoot, uint64 nonce)',
     'event DepositETH(address indexed sender, bytes32 indexed lezRecipient, uint256 amount, uint64 indexed nonce)'
   ];
 
-  const contract = new ethers.Contract(LOCKER_ADDRESS, abi, signer);
+  const contract = new ethers.Contract(options.locker, abi, signer);
 
   console.log('\n[+] Broadcasting deposit transaction to Sepolia...');
-  const tx = await contract.depositETH(recipientBytes32, { value: amountWei });
+  const tx = options.commitment
+    ? await contract.depositShieldedETH(formatBytes32Recipient(options.commitment), { value: amountWei })
+    : await contract.depositETH(formatBytes32Recipient(options.recipient), { value: amountWei });
   console.log(`[+] Tx Hash Broadcasted: ${tx.hash}`);
   console.log('[-] Waiting for block confirmation...');
 

@@ -65,10 +65,15 @@ def b58encode(b: bytes) -> str:
 def b58decode(s: str) -> bytes:
     n = 0
     for ch in s:
+        if ch not in B58_ALPHABET:
+            raise ValueError(f"invalid base58 character {ch!r}")
         n = n * 58 + B58_ALPHABET.index(ch)
     pad = len(s) - len(s.lstrip("1"))
     raw = n.to_bytes((n.bit_length() + 7) // 8, "big") if n else b""
-    return b"\x00" * pad + raw
+    out = b"\x00" * pad + raw
+    if len(out) != 32:
+        raise ValueError(f"decoded base58 length {len(out)} != 32 bytes")
+    return out
 
 
 def derive_pda(program_bytes: bytes, seed32: bytes) -> str:
@@ -108,18 +113,24 @@ def call_rpc(rpc_url: str, method: str, params: list):
 
 def get_shards(rpc_url: str, account_id: str) -> dict:
     res = call_rpc(rpc_url, "getAccount", [account_id])
+    if res.get("error") is not None:
+        return {}
     result = res.get("result")
     if not isinstance(result, dict):
         return {}
     data = result.get("data")
     if not isinstance(data, dict):
         return {}
-    shards = data.get("shards")
+    shards = data.get("actor_states")
+    if not isinstance(shards, dict):
+        shards = data.get("shards")
     return shards if isinstance(shards, dict) else {}
 
 
 def get_tx_block(rpc_url: str, tx_hash: str):
     res = call_rpc(rpc_url, "getTransaction", [tx_hash])
+    if res.get("error") is not None:
+        return None
     r = res.get("result")
     if isinstance(r, list) and len(r) > 1:
         return r[1] if isinstance(r[1], int) else r[1].get("height")
@@ -131,10 +142,14 @@ def get_block_timestamp_ms(rpc_url: str, block_id: int) -> int:
     if not isinstance(b64, str):
         return -1
     raw = base64.b64decode(b64)
+    if len(raw) < 80:
+        return -1
     return struct.unpack_from("<q", raw, 72)[0]
 
 
 def decode_mosoo_instance(data: bytes) -> dict:
+    if len(data) < 252:
+        raise ValueError(f"MosooInstance payload too short: {len(data)} bytes")
     off = 0
     iid = data[off:off + 32]; off += 32
     chain_id = struct.unpack_from("<Q", data, off)[0]; off += 8
@@ -150,6 +165,8 @@ def decode_mosoo_instance(data: bytes) -> dict:
     nc_tag = data[off]; off += 1
     nc_root = None
     if nc_tag == 1:
+        if len(data) - off < 32 + 136:
+            raise ValueError(f"MosooInstance truncated before next_committee: {len(data)} bytes")
         nc_root = data[off:off + 32]; off += 32
     chdr = data[off:off + 32]; off += 32
     csr = data[off:off + 32]; off += 32
@@ -174,6 +191,9 @@ def decode_mosoo_instance(data: bytes) -> dict:
 
 
 def decode_header_record(data: bytes) -> dict:
+    expected_len = struct.calcsize("<32s32sQ32sQ32sQ32s32s32s")
+    if len(data) != expected_len:
+        raise ValueError(f"MosooHeaderRecord unexpected length {len(data)} != {expected_len}")
     iid, ipda, cid, gvr, slot, bbr, ebnum, ebhash, esr, rr = struct.unpack(
         "<32s32sQ32sQ32sQ32s32s32s", data
     )
@@ -223,16 +243,24 @@ def main():
 
     print("\n--- [1/5] Sequencer Health & Distinct Program Identity ---")
     try:
-        fee_state = call_rpc(args.rpc, "getFeeState", []).get("result", {})
-    except (urllib.error.URLError, OSError, TimeoutError) as exc:
+        fee_resp = call_rpc(args.rpc, "getFeeState", [])
+        if fee_resp.get("error") is not None:
+            raise RuntimeError(f"getFeeState RPC error: {fee_resp['error']}")
+        fee_state = fee_resp.get("result")
+        if not isinstance(fee_state, dict):
+            raise RuntimeError(f"getFeeState returned unexpected result: {fee_state!r}")
+    except (urllib.error.URLError, OSError, TimeoutError, RuntimeError) as exc:
         if args.allow_offline:
             print(f"  [SKIP-OFFLINE] Could not reach {args.rpc}: {exc}")
             sys.exit(0)
         raise
-    report(fee_state.get("height", 0) > 0, f"Sequencer live height = {fee_state.get('height')}")
+    height = fee_state.get("height", 0)
+    max_exec = fee_state.get("max_gas_exec")
+    max_stor = fee_state.get("max_gas_stor")
+    report(isinstance(height, int) and height > 0, f"Sequencer live height = {height}")
     report(
-        fee_state.get("max_gas_exec") == GAS_CAP_EXEC and fee_state.get("max_gas_stor") == GAS_CAP_STOR,
-        f"Gas caps match LEZ spec (exec={fee_state.get('max_gas_exec'):,}, stor={fee_state.get('max_gas_stor'):,})",
+        max_exec == GAS_CAP_EXEC and max_stor == GAS_CAP_STOR,
+        f"Gas caps match LEZ spec (exec={max_exec}, stor={max_stor})",
     )
     report(
         prog_id != UNASSOCIATED_REF_PROGRAM,
@@ -315,11 +343,20 @@ def main():
     reconstructed_chunks = []
     for i, s in enumerate(segs):
         shard = bytes(get_shards(args.rpc, s["account_id"]).get(LOADER_B58, []))
+        if len(shard) < 5:
+            report(False, f"Segment[{i}] {s['account_id'][:12]}... missing or truncated ({len(shard)}B)")
+            continue
         code_len = struct.unpack_from("<I", shard, 0)[0]
+        if len(shard) < 4 + code_len + 1:
+            report(False, f"Segment[{i}] {s['account_id'][:12]}... truncated code ({len(shard)}B < {4 + code_len + 1}B)")
+            continue
         code_bytes = shard[4 : 4 + code_len]
         reconstructed_chunks.append(code_bytes)
         total_user_elf += code_len
         next_tag = shard[4 + code_len]
+        if next_tag == 1 and len(shard) < 37 + code_len:
+            report(False, f"Segment[{i}] {s['account_id'][:12]}... missing next segment pointer")
+            continue
         next_acc = b58encode(shard[5 + code_len : 37 + code_len]) if next_tag == 1 else None
         expected_next = segs[i + 1]["account_id"] if i + 1 < len(segs) else None
         mined_blk = get_tx_block(args.rpc, s["tx_hash"])

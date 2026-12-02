@@ -8,7 +8,7 @@ Write-Host "====================================================================
 Write-Host "`n[1/18] Checking entire workspace compilation..." -ForegroundColor Yellow
 cargo check --workspace
 
-Write-Host "`n[2/18] Running all workspace Rust unit, integration & doc-tests (342 tests)..." -ForegroundColor Yellow
+Write-Host "`n[2/18] Running all workspace Rust unit, integration & doc-tests (350 tests)..." -ForegroundColor Yellow
 cargo test --workspace
 
 Write-Host "`n[3/18] Running Two-Way Bridge End-to-End Integration Suite (25 tests)..." -ForegroundColor Yellow
@@ -17,7 +17,7 @@ cargo test --test two_way_bridge_tests
 Write-Host "`n[4/18] Running Adversarial & Mutation Test Suite (50 tests, 42 attack vectors)..." -ForegroundColor Yellow
 cargo test --test adversarial_mutation_tests
 
-Write-Host "`n[5/18] Running Security Hardening & Boundary Suite (58 tests)..." -ForegroundColor Yellow
+Write-Host "`n[5/18] Running Security Hardening & Boundary Suite (60 tests)..." -ForegroundColor Yellow
 cargo test --test security_hardening_tests
 
 Write-Host "`n[6/18] Running Privacy & Zero-Correlation Test Suite (6 tests)..." -ForegroundColor Yellow
@@ -32,7 +32,7 @@ cargo test --test sequencer_e2e_tests
 Write-Host "`n[9/18] Running Real Ethereum Beacon Chain Vector Tests (4 tests)..." -ForegroundColor Yellow
 cargo test --test real_chain_vectors_tests
 
-Write-Host "`n[10/18] Running Daemon Operational Tests (18 tests)..." -ForegroundColor Yellow
+Write-Host "`n[10/18] Running Daemon Operational Tests (19 tests)..." -ForegroundColor Yellow
 cargo test -p mosoo-daemon
 
 Write-Host "`n[11/18] Running Live Empirical Benchmark Suite & Emitting JSON Artifact..." -ForegroundColor Yellow
@@ -63,13 +63,13 @@ if (Get-Command py -ErrorAction SilentlyContinue) {
 }
 & $pyCmd @($pyArgs + @("scripts/verify-evidence.py"))
 
-Write-Host "`n[16/18] Running Python subprocess evidence tamper-detection suite (7 mutations)..." -ForegroundColor Yellow
+Write-Host "`n[16/18] Running Python subprocess evidence tamper-detection suite (8 mutations)..." -ForegroundColor Yellow
 & $pyCmd @($pyArgs + @("scripts/test-evidence-mutation.py"))
 
 Write-Host "`n[17/18] Verifying Mosoo's own live LEZ v0.3.1 deployment & PDAs (Co5EYuBR...)..." -ForegroundColor Yellow
 & $pyCmd @($pyArgs + @("scripts/verify-mosoo-lez.py", "--allow-offline"))
 
-Write-Host "`n[18/18] Running Foundry Solidity EVM suite (`contracts/test/`, 32 tests)..." -ForegroundColor Yellow
+Write-Host "`n[18/18] Running Foundry Solidity EVM suite (`contracts/test/`, 35 tests)..." -ForegroundColor Yellow
 $forgeCmd = $null
 if (Get-Command forge -ErrorAction SilentlyContinue) {
     $forgeCmd = (Get-Command forge).Source
@@ -79,10 +79,10 @@ if (Get-Command forge -ErrorAction SilentlyContinue) {
 if ($forgeCmd) {
     & $forgeCmd test -vvv
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-    $summaryLine = "  [SUCCESS] All 342 Rust + 32 Foundry = 374/374 checks passed!   "
+    $summaryLine = "  [SUCCESS] All 350 Rust + 35 Foundry = 385/385 checks passed!   "
 } else {
-    Write-Warning "Foundry (`forge`) not found on PATH or $env:USERPROFILE\.foundry\bin\forge.exe; skipping 32 Solidity tests (run in CI)."
-    $summaryLine = "  [SUCCESS] All 342 Rust + Python checks passed (Foundry skipped)!  "
+    Write-Warning "Foundry (`forge`) not found on PATH or $env:USERPROFILE\.foundry\bin\forge.exe; skipping 35 Solidity tests (run in CI)."
+    $summaryLine = "  [SUCCESS] All 350 Rust + Python checks passed (Foundry skipped)!  "
 }
 
 Write-Host "`n=====================================================================" -ForegroundColor Green

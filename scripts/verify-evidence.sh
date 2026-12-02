@@ -11,8 +11,8 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 MANIFEST="${REPO_ROOT}/evidence/sequencer-harness-v04/run.tsv"
 
-if [ "${1:-}" == "--manifest" ] && [ -n "${2:-}" ]; then
-    MANIFEST="$2"
+if [ "$#" -gt 0 ]; then
+    exec python3 "${SCRIPT_DIR}/verify-evidence.py" "$@"
 fi
 
 if [ ! -f "${MANIFEST}" ]; then

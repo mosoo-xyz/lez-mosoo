@@ -183,14 +183,7 @@ async function main() {
   const isDeployerAttester = await deployedInstance.isAttester(attesterAuthority);
   const tokenAllowlist = await deployedInstance.tokenAllowlistEnabled();
 
-  // One-time immutable ZK verifier configuration (RFP-022 Security Rule #8)
-  if (options.zkVerifier) {
-    console.log(`\nBinding one-time immutable zkBurnVerifier: ${options.zkVerifier}...`);
-    const tx = await deployedInstance.setZkBurnVerifier(options.zkVerifier);
-    await tx.wait(1);
-    console.log('zkBurnVerifier bound successfully.');
-  }
-
+  // ZK burn verifier is already bound atomically in the MosooLocker constructor when initialVerifier != 0.
   const configuredVerifier = await deployedInstance.zkBurnVerifier();
   console.log(`  Contract Owner    : ${owner} (${owner === deployerAddress ? 'MATCH' : 'MISMATCH'})`);
   console.log(`  Attester Authority: ${attester} (${attester === attesterAuthority ? 'MATCH' : 'MISMATCH'})`);
@@ -212,6 +205,8 @@ async function main() {
     address: deployedAddress,
     deployer: deployerAddress,
     attesterAuthority: attesterAuthority,
+    guardian: guardianAddress,
+    zkBurnVerifier: configuredVerifier,
     transactionHash: receipt.hash,
     blockNumber: receipt.blockNumber,
     gasUsed: receipt.gasUsed.toString(),

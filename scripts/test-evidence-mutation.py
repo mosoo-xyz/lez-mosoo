@@ -12,8 +12,9 @@ Mutation Scenarios:
     3. Inverted Safety Verdict (Claiming a rejected tx was applied)
     4. Fabricated Rejection Reason (Mismatched error string)
     5. Fabricated Unknown Action Label
-    6. Truncated Hash (Zeroed/Corrupted hash)
-    7. Inverted Block Finality Sequence
+    6. Corrupted Zeroed Transaction Hash
+    7. Sub-threshold Quorum Safety Inversion
+    8. Non-0x Transaction Hash Bypass Attempt
 
 Usage:
     python scripts/test-evidence-mutation.py
@@ -41,7 +42,7 @@ def main():
         canonical_content = f.read()
 
     print("=" * 80)
-    print("Mosoo Evidence Verifier Mutation Suite (7 Attack Scenarios)")
+    print("Mosoo Evidence Verifier Mutation Suite (8 Attack Scenarios)")
     print("Verifying fail-closed behavior of scripts/verify-evidence.py")
     print("=" * 80)
 
@@ -51,7 +52,7 @@ def main():
     assert code == 0, f"Canonical manifest verification failed unexpectedly:\n{stderr}"
     print("  [OK] Canonical manifest passes with 0 errors (baseline verified)")
 
-    # 7 Mutation Scenarios
+    # 8 Mutation Scenarios
     mutations = [
         (
             "Mutation 1: Tampered Transaction Hash (Byte Corruption)",
@@ -88,9 +89,14 @@ def main():
             lambda text: text.replace("sub_threshold_quorum\trefused\tInsufficientParticipation", "sub_threshold_quorum\tapplied\tSuccess"),
             "Unknown or unauthorized transaction action label"
         ),
+        (
+            "Mutation 8: Non-0x Transaction Hash Bypass Attempt",
+            lambda text: text.replace("0xfb524c5c5c61a32c", "fb524c5c5c61a32c"),
+            "Invalid tx_hash format"
+        ),
     ]
 
-    print("\n--- Executing 7 Adversarial Mutation Scenarios ---")
+    print("\n--- Executing 8 Adversarial Mutation Scenarios ---")
     all_passed = True
 
     for idx, (title, mutate_fn, expected_err_substr) in enumerate(mutations, 1):
@@ -118,7 +124,7 @@ def main():
 
     print("\n" + "=" * 80)
     if all_passed:
-        print("[+] All 7 mutation scenarios rejected by verify-evidence.py.")
+        print("[+] All 8 mutation scenarios rejected by verify-evidence.py.")
         print("[+] Status: PASS")
         print("=" * 80)
     else:

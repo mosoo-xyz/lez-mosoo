@@ -70,8 +70,15 @@ def b58encode(b: bytes) -> str:
 def b58decode(s: str) -> bytes:
     n = 0
     for c in s:
+        if c not in B58_CHARS:
+            raise ValueError(f"invalid base58 character {c!r}")
         n = n * 58 + B58_CHARS.index(c)
-    return n.to_bytes(32, "big")
+    pad = len(s) - len(s.lstrip("1"))
+    raw = n.to_bytes((n.bit_length() + 7) // 8, "big") if n else b""
+    out = b"\x00" * pad + raw
+    if len(out) != 32:
+        raise ValueError(f"decoded base58 account id must be 32 bytes, got {len(out)}")
+    return out
 
 def rpc_call(url: str, method: str, params: list):
     payload = json.dumps({
@@ -111,11 +118,18 @@ def cmd_new(args):
 
 def cmd_balance(args):
     acc = args.account.replace("Public/", "").strip()
+    try:
+        raw_acc = b58decode(acc)
+        assert len(raw_acc) == 32
+    except Exception as exc:
+        print(f"Invalid Base58 account ID {acc!r}: {exc}", file=sys.stderr)
+        sys.exit(1)
     res = rpc_call(args.rpc, "getAccountBalance", [acc])
-    if "error" in res:
-        print(f"RPC Error querying balance for {acc}: {res['error']}")
-        return
-    bal = res.get("result") or 0
+    if res.get("error") is not None:
+        print(f"RPC Error querying balance for {acc}: {res['error']}", file=sys.stderr)
+        sys.exit(1)
+    bal = res.get("result")
+    bal = bal if isinstance(bal, int) else 0
     print(f"Account: Public/{acc}")
     print(f"Live Testnet Balance: {bal} LEZ")
 
@@ -125,14 +139,21 @@ def cmd_faucet_status(args):
     print(f"Sequencer RPC: {args.rpc}")
     print("=" * 60)
     fee_res = rpc_call(args.rpc, "getFeeState", [])
-    if "result" in fee_res:
+    if fee_res.get("error") is not None:
+        print(f"Warning: getFeeState RPC error: {fee_res['error']}")
+    elif isinstance(fee_res.get("result"), dict):
         f = fee_res["result"]
         print(f"Current Chain Block Height : {f.get('height')}")
         print(f"Base Execution Fee         : {f.get('base_fee_exec')}")
         print(f"Base Storage Fee           : {f.get('base_fee_stor')}")
         print(f"Single-Tx Max Execution Gas: {f.get('max_gas_exec')} (10M Gas Cap)")
     pinata_bal = rpc_call(args.rpc, "getAccountBalance", [PINATA_ACCOUNT])
-    bal = pinata_bal.get("result") or 0
+    if pinata_bal.get("error") is not None:
+        print(f"Pinata Pool Query Error    : {pinata_bal['error']}")
+        bal = 0
+    else:
+        raw_bal = pinata_bal.get("result")
+        bal = raw_bal if isinstance(raw_bal, int) else 0
     print(f"Piñata Pool Account (Base58): {PINATA_ACCOUNT}")
     print(f"Piñata Pool Balance        : {bal} LEZ")
     if bal == 0:

@@ -74,21 +74,33 @@ def main():
                     metadata[parts[0].strip()] = parts[1].strip()
                 continue
             fields = line.split("\t")
-            if len(fields) >= 8:
-                record = {
-                    "label": fields[0],
-                    "expected": fields[1],
-                    "verdict": fields[2],
-                    "block": int(fields[3]),
-                    "tx_hash": fields[4],
-                    "gas_compute": int(fields[5]),
-                    "gas_storage": int(fields[6]),
-                    "gas_total": int(fields[7]),
-                }
-                if record["expected"] == "applied":
-                    applied_records.append(record)
-                elif record["expected"] == "refused":
-                    refused_records.append(record)
+            if len(fields) < 8:
+                print(f"[!] Error: Malformed manifest row (expected >= 8 columns): {line!r}", file=sys.stderr)
+                sys.exit(1)
+            record = {
+                "label": fields[0],
+                "expected": fields[1],
+                "verdict": fields[2],
+                "block": int(fields[3]),
+                "tx_hash": fields[4],
+                "gas_compute": int(fields[5]),
+                "gas_storage": int(fields[6]),
+                "gas_total": int(fields[7]),
+            }
+            if record["expected"] == "applied":
+                applied_records.append(record)
+            elif record["expected"] == "refused":
+                refused_records.append(record)
+            else:
+                print(f"[!] Error: Unknown expected status {record['expected']!r} in row {record['label']!r}", file=sys.stderr)
+                sys.exit(1)
+
+    if not applied_records or not refused_records:
+        print(
+            f"[!] Error: Incomplete manifest (applied={len(applied_records)}, refused={len(refused_records)})",
+            file=sys.stderr,
+        )
+        sys.exit(1)
 
     total_records = len(applied_records) + len(refused_records)
     print(f"\n[+] Loaded {total_records} manifest entries ({len(applied_records)} applied, {len(refused_records)} adversarial rejections):")
@@ -100,6 +112,12 @@ def main():
     print("\n--- [Step 1/3] Verifying Single-Transaction LEZ Gas Cap (<= 10M Gas) ---")
     gas_failed = False
     for r in applied_records:
+        if r["gas_compute"] + r["gas_storage"] != r["gas_total"]:
+            print(
+                f"  [FAIL] {r['label']} gas sum mismatch: {r['gas_compute']} + {r['gas_storage']} != {r['gas_total']}",
+                file=sys.stderr,
+            )
+            gas_failed = True
         if r["gas_total"] > GAS_CAP:
             print(f"  [FAIL] {r['label']} exceeded 10M gas cap: {r['gas_total']} > {GAS_CAP}", file=sys.stderr)
             gas_failed = True
@@ -149,18 +167,33 @@ def main():
             print(f"  [FAIL] Unknown or unauthorized transaction action label: '{r['label']}'", file=sys.stderr)
             verification_failed = True
             continue
+        if r["verdict"] != "applied":
+            print(f"  [FAIL] Applied record '{r['label']}' has unexpected verdict '{r['verdict']}'", file=sys.stderr)
+            verification_failed = True
+            continue
 
-        if r["tx_hash"].startswith("0x"):
-            found_match = False
-            for line in test_output.splitlines():
-                if pattern in line and r["tx_hash"] in line:
-                    found_match = True
-                    break
-            if found_match:
-                print(f"  ok   Hash reproduced: {r['label']:<16} -> {r['tx_hash'][:18]}...")
-            else:
-                print(f"  [FAIL] Action '{r['label']}' with hash {r['tx_hash']} NOT verified in test output!", file=sys.stderr)
-                verification_failed = True
+        txh = r["tx_hash"]
+        valid_hex = txh.startswith("0x") and len(txh) == 66
+        if valid_hex:
+            try:
+                int(txh[2:], 16)
+            except ValueError:
+                valid_hex = False
+        if not valid_hex:
+            print(f"  [FAIL] Invalid tx_hash format for '{r['label']}': {txh!r}", file=sys.stderr)
+            verification_failed = True
+            continue
+
+        found_match = False
+        for line in test_output.splitlines():
+            if pattern in line and txh in line:
+                found_match = True
+                break
+        if found_match:
+            print(f"  ok   Hash reproduced: {r['label']:<16} -> {txh[:18]}...")
+        else:
+            print(f"  [FAIL] Action '{r['label']}' with hash {txh} NOT verified in test output!", file=sys.stderr)
+            verification_failed = True
 
     # 5. Strict Adversarial Invariant Rejection Check (Refused Transactions)
     print("\nVerifying adversarial mutation rejections (safety guarantees):")
