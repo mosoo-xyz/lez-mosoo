@@ -34,7 +34,7 @@ pub use mosoo_core::types::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use thiserror::Error;
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -123,6 +123,12 @@ pub enum ReceiverError {
 
     #[error("shielded commitment preimage verification failed: secret or nullifier preimage does not match attested commitment")]
     InvalidShieldedPreimage,
+
+    #[error("shielded burn nullifier has already been spent")]
+    ShieldedBurnAlreadySpent,
+
+    #[error("zero address is not permitted for recipient or destination")]
+    ZeroAddress,
 
     #[error("arithmetic overflow in token operation")]
     Overflow,
@@ -590,6 +596,7 @@ pub struct ShieldedErc20ClaimWitness {
 
 /// Verifies and claims a privacy-shielded statement (where `statement.binding` is `StatementBinding::Shielded`),
 /// verifying the commitment and blinded identifiers against the claimant's private witness preimage.
+#[cfg(any(test, feature = "test-harness"))]
 pub fn claim_shielded_statement_u256(
     statement: &VerifiedStatement,
     witness: &ShieldedErc20ClaimWitness,
@@ -741,11 +748,17 @@ pub fn claim_shielded_statement_u256(
         });
     }
 
-    if nullifiers.is_used(&statement.statement_id) || nullifiers.is_used(&statement.subject_key) {
+    if nullifiers.is_used(&statement.statement_id)
+        || nullifiers.is_used(&statement.subject_key)
+        || nullifiers.is_used(&unblinded_id)
+        || nullifiers.is_used(&unblinded_subject_key)
+    {
         return Err(ReceiverError::AlreadyClaimed);
     }
     nullifiers.mark_used(statement.statement_id);
     nullifiers.mark_used(statement.subject_key);
+    nullifiers.mark_used(unblinded_id);
+    nullifiers.mark_used(unblinded_subject_key);
 
     Ok(verified_amount)
 }
@@ -1557,9 +1570,9 @@ pub fn claim_atomic_u256(
 
     let verified_amount = statement.value_as_u256();
     if verified_amount < args.min_amount {
-        return Err(ReceiverError::AmountTooLow {
-            min_amount: args.min_amount.to::<u128>(),
-            actual: verified_amount.to::<u128>(),
+        return Err(ReceiverError::AmountTooLowU256 {
+            min_amount: args.min_amount,
+            actual: verified_amount,
         });
     }
 
@@ -1624,12 +1637,32 @@ pub fn verify_authenticated_store_erc20_claim_details<S: mosoo_core::types::Acco
     nullifiers: &NullifierSet,
     config: &TrustedBridgeConfig,
 ) -> Result<(VerifiedStatement, u64), ReceiverError> {
+    verify_authenticated_store_erc20_claim_details_inner(
+        store,
+        instance_pda,
+        header_pda,
+        args,
+        nullifiers,
+        config,
+        false,
+    )
+}
+
+fn verify_authenticated_store_erc20_claim_details_inner<S: mosoo_core::types::AccountStore>(
+    store: &S,
+    instance_pda: &[u8; 32],
+    header_pda: Option<&[u8; 32]>,
+    args: AtomicErc20ClaimArgsU256,
+    nullifiers: &NullifierSet,
+    config: &TrustedBridgeConfig,
+    require_deposit_binding: bool,
+) -> Result<(VerifiedStatement, u64), ReceiverError> {
     // 1. Load program-owned TrustedBridgeConfig from persistent storage.
     let loaded_config = TrustedBridgeConfig::load_strict(store).map_err(|e| {
         ReceiverError::AttestationFailed(format!("program-owned config verification failed: {e}"))
     })?;
 
-    if config != &loaded_config {
+    if !config.policy_matches(&loaded_config) {
         return Err(ReceiverError::AttestationFailed(
             "caller-supplied configuration does not match persistent program-owned configuration"
                 .into(),
@@ -1698,6 +1731,9 @@ pub fn verify_authenticated_store_erc20_claim_details<S: mosoo_core::types::Acco
 
     match &statement.binding {
         StatementBinding::Storage { contract, .. } => {
+            if require_deposit_binding {
+                return Err(ReceiverError::DepositBackingRequired);
+            }
             if *contract != args.expected_token_contract {
                 return Err(ReceiverError::TokenContractMismatch {
                     expected: args.expected_token_contract,
@@ -1706,6 +1742,9 @@ pub fn verify_authenticated_store_erc20_claim_details<S: mosoo_core::types::Acco
             }
         }
         StatementBinding::ReceiptLog { emitter, .. } => {
+            if require_deposit_binding {
+                return Err(ReceiverError::DepositBackingRequired);
+            }
             if *emitter != args.expected_token_contract {
                 return Err(ReceiverError::TokenContractMismatch {
                     expected: args.expected_token_contract,
@@ -1719,6 +1758,9 @@ pub fn verify_authenticated_store_erc20_claim_details<S: mosoo_core::types::Acco
             recipient,
             ..
         } => {
+            if require_deposit_binding {
+                return Err(ReceiverError::DepositBackingRequired);
+            }
             if *token_contract != args.expected_token_contract {
                 return Err(ReceiverError::TokenContractMismatch {
                     expected: args.expected_token_contract,
@@ -1795,9 +1837,9 @@ pub fn verify_authenticated_store_erc20_claim_details<S: mosoo_core::types::Acco
     let verified_val = statement.value_as_u256();
 
     if verified_val < args.min_amount {
-        return Err(ReceiverError::AmountTooLow {
-            min_amount: args.min_amount.to::<u128>(),
-            actual: verified_val.to::<u128>(),
+        return Err(ReceiverError::AmountTooLowU256 {
+            min_amount: args.min_amount,
+            actual: verified_val,
         });
     }
 
@@ -1831,6 +1873,16 @@ pub fn commit_erc20_nullifiers<S: mosoo_core::types::AccountStore>(
     statement: &VerifiedStatement,
     current_slot: u64,
 ) -> Result<(), ReceiverError> {
+    commit_erc20_nullifiers_with_extra(store, nullifiers, statement, current_slot, None)
+}
+
+fn commit_erc20_nullifiers_with_extra<S: mosoo_core::types::AccountStore>(
+    store: &mut S,
+    nullifiers: &mut NullifierSet,
+    statement: &VerifiedStatement,
+    current_slot: u64,
+    extra_claim_nullifier: Option<([u8; 32], [u8; 32], [u8; 32])>,
+) -> Result<(), ReceiverError> {
     let nullifier_pda = derive_nullifier_pda(&MOSOO_PROGRAM_ID, &statement.statement_id);
     let subject_pda = if statement.subject_key != [0u8; 32] {
         Some(derive_nullifier_pda(
@@ -1854,6 +1906,20 @@ pub fn commit_erc20_nullifiers<S: mosoo_core::types::AccountStore>(
     if let Some(sub_pda) = subject_pda {
         batch.push((sub_pda, encoded, MOSOO_PROGRAM_ID));
     }
+    if let Some((claim_nullifier_pda, claim_nullifier, commitment)) = extra_claim_nullifier {
+        let claim_rec = NullifierAccount {
+            statement_id: claim_nullifier,
+            subject_key: commitment,
+            spent_slot: current_slot,
+            is_spent: true,
+        };
+        let encoded_claim = serde_json::to_vec(&claim_rec).map_err(|e| {
+            ReceiverError::AttestationFailed(format!(
+                "failed to serialize claim nullifier PDA: {e}"
+            ))
+        })?;
+        batch.push((claim_nullifier_pda, encoded_claim, MOSOO_PROGRAM_ID));
+    }
     store
         .try_set_accounts_batch_with_owner(&batch)
         .map_err(|e| {
@@ -1865,6 +1931,9 @@ pub fn commit_erc20_nullifiers<S: mosoo_core::types::AccountStore>(
     nullifiers.mark_used(statement.statement_id);
     if statement.subject_key != [0u8; 32] {
         nullifiers.mark_used(statement.subject_key);
+    }
+    if let Some((_, claim_nullifier, _)) = extra_claim_nullifier {
+        nullifiers.mark_used(claim_nullifier);
     }
 
     Ok(())
@@ -1986,6 +2055,8 @@ pub struct Erc20Ledger {
     total_supplies: HashMap<[u8; 20], u128>,
     total_burned: HashMap<[u8; 20], u128>,
     burn_receipts: HashMap<[u8; 32], Erc20BurnReceipt>,
+    #[serde(default)]
+    shielded_burn_nullifiers: HashSet<[u8; 32]>,
     /// Authenticated program-owned bridge configuration (trusted lockers & token allowlist per chain)
     pub config: TrustedBridgeConfig,
 }
@@ -1997,6 +2068,7 @@ impl Default for Erc20Ledger {
             total_supplies: HashMap::new(),
             total_burned: HashMap::new(),
             burn_receipts: HashMap::new(),
+            shielded_burn_nullifiers: HashSet::new(),
             config: TrustedBridgeConfig::canonical(),
         }
     }
@@ -2093,13 +2165,14 @@ impl Erc20Ledger {
         args: AtomicErc20ClaimArgsU256,
         nullifiers: &mut NullifierSet,
     ) -> Result<U256, ReceiverError> {
-        let (statement, current_slot) = verify_authenticated_store_erc20_claim_details(
+        let (statement, current_slot) = verify_authenticated_store_erc20_claim_details_inner(
             store,
             instance_pda,
             header_pda,
             args.clone(),
             nullifiers,
             &self.config,
+            true,
         )?;
 
         let verified_amount = statement.value_as_u256();
@@ -2111,6 +2184,9 @@ impl Erc20Ledger {
 
         let token = args.expected_token_contract;
         let recipient = args.recipient;
+        if recipient == [0u8; 32] {
+            return Err(ReceiverError::ZeroAddress);
+        }
         let current_balance = self.get_balance(&token, &recipient);
         let new_balance = current_balance
             .checked_add(amount_u128)
@@ -2154,12 +2230,15 @@ impl Erc20Ledger {
         args: ShieldedErc20ClaimArgs,
         nullifiers: &mut NullifierSet,
     ) -> Result<U256, ReceiverError> {
+        if args.recipient == [0u8; 32] {
+            return Err(ReceiverError::ZeroAddress);
+        }
         let loaded_config = TrustedBridgeConfig::load_strict(store).map_err(|e| {
             ReceiverError::AttestationFailed(format!(
                 "program-owned config verification failed: {e}"
             ))
         })?;
-        if self.config != loaded_config {
+        if !self.config.policy_matches(&loaded_config) {
             return Err(ReceiverError::AttestationFailed(
                 "caller-supplied configuration does not match persistent program-owned configuration".into(),
             ));
@@ -2326,30 +2405,13 @@ impl Erc20Ledger {
             .ok_or(ReceiverError::Overflow)?;
 
         // Commit statement + subject PDAs and claim_nullifier PDA atomically
-        let claim_rec = NullifierAccount {
-            statement_id: claim_nullifier,
-            subject_key: commitment,
-            spent_slot: current_slot,
-            is_spent: true,
-        };
-        let encoded_claim = serde_json::to_vec(&claim_rec).map_err(|e| {
-            ReceiverError::AttestationFailed(format!(
-                "failed to serialize claim nullifier PDA: {e}"
-            ))
-        })?;
-        store
-            .try_set_accounts_batch_with_owner(&[(
-                claim_nullifier_pda,
-                encoded_claim,
-                MOSOO_PROGRAM_ID,
-            )])
-            .map_err(|e| {
-                ReceiverError::AttestationFailed(format!(
-                    "failed to persist shielded claim nullifier PDA: {e}"
-                ))
-            })?;
-        commit_erc20_nullifiers(store, nullifiers, &statement, current_slot)?;
-        nullifiers.mark_used(claim_nullifier);
+        commit_erc20_nullifiers_with_extra(
+            store,
+            nullifiers,
+            &statement,
+            current_slot,
+            Some((claim_nullifier_pda, claim_nullifier, commitment)),
+        )?;
 
         let key = (token_contract, args.recipient);
         let entry = self.accounts.entry(key).or_insert_with(|| Erc20Account {
@@ -2377,12 +2439,63 @@ impl Erc20Ledger {
         amount: u128,
         burn_secret: &[u8; 32],
     ) -> Result<[u8; 32], ReceiverError> {
+        if !is_supported_chain_id(chain_id) {
+            return Err(ReceiverError::WrongChain(chain_id));
+        }
+        if *source_instance == [0u8; 32] {
+            return Err(ReceiverError::UnauthenticatedSourceInstance);
+        }
+        if *token == [0u8; 20] {
+            return Err(ReceiverError::ZeroAddress);
+        }
         if amount == 0 {
             return Err(ReceiverError::AmountTooLow {
                 min_amount: 1,
                 actual: 0,
             });
         }
+        let burn_nullifier = derive_shielded_burn_nullifier(
+            chain_id,
+            source_instance,
+            token,
+            &U256::from(amount).to_be_bytes::<32>(),
+            burn_secret,
+        );
+        if self.shielded_burn_nullifiers.contains(&burn_nullifier) {
+            return Err(ReceiverError::ShieldedBurnAlreadySpent);
+        }
+
+        let (new_balance, new_burn_count) = {
+            let user =
+                self.accounts
+                    .get(&(*token, *owner))
+                    .ok_or(ReceiverError::AccountNotFound {
+                        token: *token,
+                        owner: *owner,
+                    })?;
+            if user.balance < amount {
+                return Err(ReceiverError::InsufficientBalance {
+                    available: user.balance,
+                    requested: amount,
+                });
+            }
+            (
+                user.balance - amount,
+                user.burn_count
+                    .checked_add(1)
+                    .ok_or(ReceiverError::Overflow)?,
+            )
+        };
+        let current_supply = self.get_total_supply(token);
+        let new_supply = current_supply
+            .checked_sub(amount)
+            .ok_or(ReceiverError::Overflow)?;
+        let current_burned = self.get_total_burned(token);
+        let new_burned = current_burned
+            .checked_add(amount)
+            .ok_or(ReceiverError::Overflow)?;
+
+        self.shielded_burn_nullifiers.insert(burn_nullifier);
         let user =
             self.accounts
                 .get_mut(&(*token, *owner))
@@ -2390,26 +2503,12 @@ impl Erc20Ledger {
                     token: *token,
                     owner: *owner,
                 })?;
-        if user.balance < amount {
-            return Err(ReceiverError::InsufficientBalance {
-                available: user.balance,
-                requested: amount,
-            });
-        }
-        user.balance -= amount;
-        user.burn_count += 1;
-        let supply = self.total_supplies.entry(*token).or_insert(0);
-        *supply -= amount;
-        let burned = self.total_burned.entry(*token).or_insert(0);
-        *burned = burned.checked_add(amount).ok_or(ReceiverError::Overflow)?;
+        user.balance = new_balance;
+        user.burn_count = new_burn_count;
+        self.total_supplies.insert(*token, new_supply);
+        self.total_burned.insert(*token, new_burned);
 
-        Ok(derive_shielded_burn_nullifier(
-            chain_id,
-            source_instance,
-            token,
-            &U256::from(amount).to_be_bytes::<32>(),
-            burn_secret,
-        ))
+        Ok(burn_nullifier)
     }
 
     /// Mint synthetic tokens from an in-guest atomic execution proof with full 256-bit validation.
@@ -2738,6 +2837,9 @@ impl Erc20Ledger {
         to: &[u8; 32],
         amount: u128,
     ) -> Result<(), ReceiverError> {
+        if *to == [0u8; 32] {
+            return Err(ReceiverError::ZeroAddress);
+        }
         if amount == 0 {
             return Ok(());
         }
@@ -2757,6 +2859,27 @@ impl Erc20Ledger {
             }
             return Ok(());
         }
+        let from_balance = {
+            let from_entry =
+                self.accounts
+                    .get(&(*token, *from))
+                    .ok_or(ReceiverError::AccountNotFound {
+                        token: *token,
+                        owner: *from,
+                    })?;
+            if from_entry.balance < amount {
+                return Err(ReceiverError::InsufficientBalance {
+                    available: from_entry.balance,
+                    requested: amount,
+                });
+            }
+            from_entry.balance
+        };
+        let new_to_balance = self
+            .get_balance(token, to)
+            .checked_add(amount)
+            .ok_or(ReceiverError::Overflow)?;
+
         let from_entry =
             self.accounts
                 .get_mut(&(*token, *from))
@@ -2764,14 +2887,7 @@ impl Erc20Ledger {
                     token: *token,
                     owner: *from,
                 })?;
-
-        if from_entry.balance < amount {
-            return Err(ReceiverError::InsufficientBalance {
-                available: from_entry.balance,
-                requested: amount,
-            });
-        }
-        from_entry.balance -= amount;
+        from_entry.balance = from_balance - amount;
 
         let to_entry = self
             .accounts
@@ -2783,10 +2899,7 @@ impl Erc20Ledger {
                 deposit_count: 0,
                 burn_count: 0,
             });
-        to_entry.balance = to_entry
-            .balance
-            .checked_add(amount)
-            .ok_or(ReceiverError::Overflow)?;
+        to_entry.balance = new_to_balance;
 
         Ok(())
     }
@@ -2802,12 +2915,48 @@ impl Erc20Ledger {
         eth_recipient: &[u8; 20],
         lez_slot: u64,
     ) -> Result<Erc20BurnReceipt, ReceiverError> {
+        if !is_supported_chain_id(chain_id) {
+            return Err(ReceiverError::WrongChain(chain_id));
+        }
+        if *eth_recipient == [0u8; 20] {
+            return Err(ReceiverError::ZeroAddress);
+        }
         if amount == 0 {
             return Err(ReceiverError::AmountTooLow {
                 min_amount: 1,
                 actual: 0,
             });
         }
+
+        let (new_balance, burn_nonce) = {
+            let user =
+                self.accounts
+                    .get(&(*token, *owner))
+                    .ok_or(ReceiverError::AccountNotFound {
+                        token: *token,
+                        owner: *owner,
+                    })?;
+            if user.balance < amount {
+                return Err(ReceiverError::InsufficientBalance {
+                    available: user.balance,
+                    requested: amount,
+                });
+            }
+            (
+                user.balance - amount,
+                user.burn_count
+                    .checked_add(1)
+                    .ok_or(ReceiverError::Overflow)?,
+            )
+        };
+        let new_supply = self
+            .get_total_supply(token)
+            .checked_sub(amount)
+            .ok_or(ReceiverError::Overflow)?;
+        let new_burned = self
+            .get_total_burned(token)
+            .checked_add(amount)
+            .ok_or(ReceiverError::Overflow)?;
 
         let user =
             self.accounts
@@ -2816,23 +2965,10 @@ impl Erc20Ledger {
                     token: *token,
                     owner: *owner,
                 })?;
-
-        if user.balance < amount {
-            return Err(ReceiverError::InsufficientBalance {
-                available: user.balance,
-                requested: amount,
-            });
-        }
-
-        user.balance -= amount;
-        user.burn_count += 1;
-        let burn_nonce = user.burn_count;
-
-        let supply = self.total_supplies.entry(*token).or_insert(0);
-        *supply -= amount;
-
-        let burned = self.total_burned.entry(*token).or_insert(0);
-        *burned = burned.checked_add(amount).ok_or(ReceiverError::Overflow)?;
+        user.balance = new_balance;
+        user.burn_count = burn_nonce;
+        self.total_supplies.insert(*token, new_supply);
+        self.total_burned.insert(*token, new_burned);
 
         let burn_id = derive_burn_erc20_id(
             chain_id,

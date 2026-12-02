@@ -12,7 +12,7 @@ pub use mosoo_core::types::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use thiserror::Error;
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -95,6 +95,12 @@ pub enum EtherReceiverError {
 
     #[error("shielded commitment preimage verification failed: secret or nullifier preimage does not match attested commitment")]
     InvalidShieldedPreimage,
+
+    #[error("shielded burn nullifier has already been spent")]
+    ShieldedBurnAlreadySpent,
+
+    #[error("zero address is not permitted for recipient or destination")]
+    ZeroAddress,
 }
 
 /// Claim parameters for an RFP-022 unlinkable shielded native ETH deposit claim (`DepositCommitted` with `token = Address::ZERO`).
@@ -545,6 +551,7 @@ pub struct ShieldedEtherClaimWitness {
 
 /// Verifies and claims a privacy-shielded native ETH statement (where `statement.binding` is `StatementBinding::Shielded`),
 /// verifying the commitment and blinded identifiers against the claimant's private witness preimage.
+#[cfg(any(test, feature = "test-harness"))]
 pub fn claim_shielded_ether_statement_u256(
     statement: &VerifiedStatement,
     witness: &ShieldedEtherClaimWitness,
@@ -672,11 +679,17 @@ pub fn claim_shielded_ether_statement_u256(
         });
     }
 
-    if nullifiers.is_used(&statement.statement_id) || nullifiers.is_used(&statement.subject_key) {
+    if nullifiers.is_used(&statement.statement_id)
+        || nullifiers.is_used(&statement.subject_key)
+        || nullifiers.is_used(&unblinded_id)
+        || nullifiers.is_used(&unblinded_subject_key)
+    {
         return Err(EtherReceiverError::AlreadyClaimed);
     }
     nullifiers.mark_used(statement.statement_id);
     nullifiers.mark_used(statement.subject_key);
+    nullifiers.mark_used(unblinded_id);
+    nullifiers.mark_used(unblinded_subject_key);
 
     Ok(verified_wei)
 }
@@ -1290,9 +1303,9 @@ pub fn claim_ether_atomic_u256(
 
     let verified_wei = statement.value_as_u256();
     if verified_wei < args.min_wei {
-        return Err(EtherReceiverError::BalanceTooLow {
-            actual: verified_wei.to::<u128>(),
-            required: args.min_wei.to::<u128>(),
+        return Err(EtherReceiverError::BalanceTooLowU256 {
+            actual: verified_wei,
+            required: args.min_wei,
         });
     }
 
@@ -1371,6 +1384,7 @@ pub struct AccountBalanceAttestation {
 ///
 /// Returns a strongly-typed `AccountBalanceAttestation` strictly binding the account address
 /// and verified balance. Ordinary account balance attestations cannot be used to mint bridge tokens.
+#[cfg(any(test, feature = "test-harness"))]
 pub fn claim_account_balance_atomic(
     args: AtomicEtherClaimArgs,
     nullifiers: &mut EtherNullifierSet,
@@ -1630,7 +1644,7 @@ pub fn verify_native_eth_deposit_authenticated_store_details<S: mosoo_core::type
         ))
     })?;
 
-    if config != &loaded_config {
+    if !config.policy_matches(&loaded_config) {
         return Err(EtherReceiverError::AttestationFailed(
             "caller-supplied configuration does not match persistent program-owned configuration"
                 .into(),
@@ -1806,6 +1820,16 @@ pub fn commit_ether_nullifiers<S: mosoo_core::types::AccountStore>(
     statement: &VerifiedStatement,
     slot: u64,
 ) -> Result<(), EtherReceiverError> {
+    commit_ether_nullifiers_with_extra(store, nullifiers, statement, slot, None)
+}
+
+fn commit_ether_nullifiers_with_extra<S: mosoo_core::types::AccountStore>(
+    store: &mut S,
+    nullifiers: &mut EtherNullifierSet,
+    statement: &VerifiedStatement,
+    slot: u64,
+    extra_claim_nullifier: Option<([u8; 32], [u8; 32], [u8; 32])>,
+) -> Result<(), EtherReceiverError> {
     let nullifier_pda = derive_ether_nullifier_pda(&MOSOO_PROGRAM_ID, &statement.statement_id);
     let subject_pda = if statement.subject_key != [0u8; 32] {
         Some(derive_ether_nullifier_pda(
@@ -1829,6 +1853,20 @@ pub fn commit_ether_nullifiers<S: mosoo_core::types::AccountStore>(
     if let Some(sub_pda) = subject_pda {
         batch.push((sub_pda, encoded, MOSOO_PROGRAM_ID));
     }
+    if let Some((claim_nullifier_pda, claim_nullifier, commitment)) = extra_claim_nullifier {
+        let claim_rec = EtherNullifierAccount {
+            statement_id: claim_nullifier,
+            subject_key: commitment,
+            spent_slot: slot,
+            is_spent: true,
+        };
+        let encoded_claim = serde_json::to_vec(&claim_rec).map_err(|e| {
+            EtherReceiverError::AttestationFailed(format!(
+                "failed to serialize claim nullifier PDA: {e}"
+            ))
+        })?;
+        batch.push((claim_nullifier_pda, encoded_claim, MOSOO_PROGRAM_ID));
+    }
     store
         .try_set_accounts_batch_with_owner(&batch)
         .map_err(|e| {
@@ -1840,6 +1878,9 @@ pub fn commit_ether_nullifiers<S: mosoo_core::types::AccountStore>(
     nullifiers.mark_used(statement.statement_id);
     if statement.subject_key != [0u8; 32] {
         nullifiers.mark_used(statement.subject_key);
+    }
+    if let Some((_, claim_nullifier, _)) = extra_claim_nullifier {
+        nullifiers.mark_used(claim_nullifier);
     }
 
     Ok(())
@@ -1954,6 +1995,8 @@ pub struct MethLedger {
     pub total_supply_wei: u128,
     pub total_burned_wei: u128,
     burn_receipts: HashMap<[u8; 32], BurnReceipt>,
+    #[serde(default)]
+    shielded_burn_nullifiers: HashSet<[u8; 32]>,
     /// Authenticated program-owned bridge configuration (trusted lockers per chain)
     pub config: TrustedBridgeConfig,
 }
@@ -1965,6 +2008,7 @@ impl Default for MethLedger {
             total_supply_wei: 0,
             total_burned_wei: 0,
             burn_receipts: HashMap::new(),
+            shielded_burn_nullifiers: HashSet::new(),
             config: TrustedBridgeConfig::canonical(),
         }
     }
@@ -2068,6 +2112,9 @@ impl MethLedger {
             .try_into()
             .map_err(|_| EtherReceiverError::Overflow)?;
 
+        if receipt.recipient == [0u8; 32] {
+            return Err(EtherReceiverError::ZeroAddress);
+        }
         let current_balance = self.get_balance(&receipt.recipient);
         let new_balance = current_balance
             .checked_add(amount_u128)
@@ -2110,12 +2157,15 @@ impl MethLedger {
         args: ShieldedEthClaimArgs,
         nullifiers: &mut EtherNullifierSet,
     ) -> Result<u128, EtherReceiverError> {
+        if args.recipient == [0u8; 32] {
+            return Err(EtherReceiverError::ZeroAddress);
+        }
         let loaded_config = TrustedBridgeConfig::load_strict(store).map_err(|e| {
             EtherReceiverError::AttestationFailed(format!(
                 "program-owned config verification failed: {e}"
             ))
         })?;
-        if self.config != loaded_config {
+        if !self.config.policy_matches(&loaded_config) {
             return Err(EtherReceiverError::AttestationFailed(
                 "caller-supplied configuration does not match persistent program-owned configuration".into(),
             ));
@@ -2266,30 +2316,13 @@ impl MethLedger {
             .checked_add(amount_u128)
             .ok_or(EtherReceiverError::Overflow)?;
 
-        let claim_rec = EtherNullifierAccount {
-            statement_id: claim_nullifier,
-            subject_key: commitment,
-            spent_slot: slot,
-            is_spent: true,
-        };
-        let encoded_claim = serde_json::to_vec(&claim_rec).map_err(|e| {
-            EtherReceiverError::AttestationFailed(format!(
-                "failed to serialize claim nullifier PDA: {e}"
-            ))
-        })?;
-        store
-            .try_set_accounts_batch_with_owner(&[(
-                claim_nullifier_pda,
-                encoded_claim,
-                MOSOO_PROGRAM_ID,
-            )])
-            .map_err(|e| {
-                EtherReceiverError::AttestationFailed(format!(
-                    "failed to persist shielded ETH claim nullifier PDA: {e}"
-                ))
-            })?;
-        commit_ether_nullifiers(store, nullifiers, &statement, slot)?;
-        nullifiers.mark_used(claim_nullifier);
+        commit_ether_nullifiers_with_extra(
+            store,
+            nullifiers,
+            &statement,
+            slot,
+            Some((claim_nullifier_pda, claim_nullifier, commitment)),
+        )?;
 
         let entry = self
             .accounts
@@ -2317,37 +2350,67 @@ impl MethLedger {
         amount_wei: u128,
         burn_secret: &[u8; 32],
     ) -> Result<[u8; 32], EtherReceiverError> {
+        if !is_supported_chain_id(chain_id) {
+            return Err(EtherReceiverError::WrongChain(chain_id));
+        }
+        if *source_instance == [0u8; 32] {
+            return Err(EtherReceiverError::UnauthenticatedSourceInstance);
+        }
         if amount_wei == 0 {
             return Err(EtherReceiverError::BalanceTooLow {
                 actual: 0,
                 required: 1,
             });
         }
-        let user = self
-            .accounts
-            .get_mut(owner)
-            .ok_or(EtherReceiverError::AccountNotFound(*owner))?;
-        if user.balance_wei < amount_wei {
-            return Err(EtherReceiverError::InsufficientBalance {
-                available: user.balance_wei,
-                requested: amount_wei,
-            });
-        }
-        user.balance_wei -= amount_wei;
-        user.burn_count += 1;
-        self.total_supply_wei -= amount_wei;
-        self.total_burned_wei = self
-            .total_burned_wei
-            .checked_add(amount_wei)
-            .ok_or(EtherReceiverError::Overflow)?;
-
-        Ok(derive_shielded_burn_nullifier(
+        let burn_nullifier = derive_shielded_burn_nullifier(
             chain_id,
             source_instance,
             &[0u8; 20],
             &U256::from(amount_wei).to_be_bytes::<32>(),
             burn_secret,
-        ))
+        );
+        if self.shielded_burn_nullifiers.contains(&burn_nullifier) {
+            return Err(EtherReceiverError::ShieldedBurnAlreadySpent);
+        }
+
+        let (new_balance, new_burn_count) = {
+            let user = self
+                .accounts
+                .get(owner)
+                .ok_or(EtherReceiverError::AccountNotFound(*owner))?;
+            if user.balance_wei < amount_wei {
+                return Err(EtherReceiverError::InsufficientBalance {
+                    available: user.balance_wei,
+                    requested: amount_wei,
+                });
+            }
+            (
+                user.balance_wei - amount_wei,
+                user.burn_count
+                    .checked_add(1)
+                    .ok_or(EtherReceiverError::Overflow)?,
+            )
+        };
+        let new_supply = self
+            .total_supply_wei
+            .checked_sub(amount_wei)
+            .ok_or(EtherReceiverError::Overflow)?;
+        let new_burned = self
+            .total_burned_wei
+            .checked_add(amount_wei)
+            .ok_or(EtherReceiverError::Overflow)?;
+
+        self.shielded_burn_nullifiers.insert(burn_nullifier);
+        let user = self
+            .accounts
+            .get_mut(owner)
+            .ok_or(EtherReceiverError::AccountNotFound(*owner))?;
+        user.balance_wei = new_balance;
+        user.burn_count = new_burn_count;
+        self.total_supply_wei = new_supply;
+        self.total_burned_wei = new_burned;
+
+        Ok(burn_nullifier)
     }
 
     /// Convenience alias for `mint_deposit_authenticated_store_u256`.
@@ -2640,6 +2703,9 @@ impl MethLedger {
         to: &[u8; 32],
         amount_wei: u128,
     ) -> Result<(), EtherReceiverError> {
+        if *to == [0u8; 32] {
+            return Err(EtherReceiverError::ZeroAddress);
+        }
         if amount_wei == 0 {
             return Ok(());
         }
@@ -2656,18 +2722,29 @@ impl MethLedger {
             }
             return Ok(());
         }
+        let from_balance = {
+            let from_account = self
+                .accounts
+                .get(from)
+                .ok_or(EtherReceiverError::AccountNotFound(*from))?;
+            if from_account.balance_wei < amount_wei {
+                return Err(EtherReceiverError::InsufficientBalance {
+                    available: from_account.balance_wei,
+                    requested: amount_wei,
+                });
+            }
+            from_account.balance_wei
+        };
+        let new_to_balance = self
+            .get_balance(to)
+            .checked_add(amount_wei)
+            .ok_or(EtherReceiverError::Overflow)?;
+
         let from_account = self
             .accounts
             .get_mut(from)
             .ok_or(EtherReceiverError::AccountNotFound(*from))?;
-
-        if from_account.balance_wei < amount_wei {
-            return Err(EtherReceiverError::InsufficientBalance {
-                available: from_account.balance_wei,
-                requested: amount_wei,
-            });
-        }
-        from_account.balance_wei -= amount_wei;
+        from_account.balance_wei = from_balance - amount_wei;
 
         let to_account = self.accounts.entry(*to).or_insert_with(|| MethAccount {
             owner: *to,
@@ -2675,10 +2752,7 @@ impl MethLedger {
             deposit_count: 0,
             burn_count: 0,
         });
-        to_account.balance_wei = to_account
-            .balance_wei
-            .checked_add(amount_wei)
-            .ok_or(EtherReceiverError::Overflow)?;
+        to_account.balance_wei = new_to_balance;
 
         Ok(())
     }
@@ -2693,33 +2767,53 @@ impl MethLedger {
         eth_recipient: &[u8; 20],
         lez_slot: u64,
     ) -> Result<BurnReceipt, EtherReceiverError> {
+        if !is_supported_chain_id(chain_id) {
+            return Err(EtherReceiverError::WrongChain(chain_id));
+        }
+        if *eth_recipient == [0u8; 20] {
+            return Err(EtherReceiverError::ZeroAddress);
+        }
         if amount_wei == 0 {
             return Err(EtherReceiverError::BalanceTooLow {
                 actual: 0,
                 required: 1,
             });
         }
+        let (new_balance, burn_nonce) = {
+            let user = self
+                .accounts
+                .get(owner)
+                .ok_or(EtherReceiverError::AccountNotFound(*owner))?;
+            if user.balance_wei < amount_wei {
+                return Err(EtherReceiverError::InsufficientBalance {
+                    available: user.balance_wei,
+                    requested: amount_wei,
+                });
+            }
+            (
+                user.balance_wei - amount_wei,
+                user.burn_count
+                    .checked_add(1)
+                    .ok_or(EtherReceiverError::Overflow)?,
+            )
+        };
+        let new_supply = self
+            .total_supply_wei
+            .checked_sub(amount_wei)
+            .ok_or(EtherReceiverError::Overflow)?;
+        let new_burned = self
+            .total_burned_wei
+            .checked_add(amount_wei)
+            .ok_or(EtherReceiverError::Overflow)?;
+
         let user = self
             .accounts
             .get_mut(owner)
             .ok_or(EtherReceiverError::AccountNotFound(*owner))?;
-
-        if user.balance_wei < amount_wei {
-            return Err(EtherReceiverError::InsufficientBalance {
-                available: user.balance_wei,
-                requested: amount_wei,
-            });
-        }
-
-        user.balance_wei -= amount_wei;
-        user.burn_count += 1;
-        let burn_nonce = user.burn_count;
-
-        self.total_supply_wei -= amount_wei;
-        self.total_burned_wei = self
-            .total_burned_wei
-            .checked_add(amount_wei)
-            .ok_or(EtherReceiverError::Overflow)?;
+        user.balance_wei = new_balance;
+        user.burn_count = burn_nonce;
+        self.total_supply_wei = new_supply;
+        self.total_burned_wei = new_burned;
 
         let burn_id = derive_burn_id(
             chain_id,

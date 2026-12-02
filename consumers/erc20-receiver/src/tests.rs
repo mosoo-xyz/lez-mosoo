@@ -2001,3 +2001,207 @@ fn test_erc20_mint_deposit_atomic_enforces_token_allowlist() {
     );
     assert_eq!(ledger.get_balance(&forbidden_token, &recipient), 0);
 }
+
+#[test]
+fn test_burn_shielded_replay_and_transfer_overflow_preserves_balances() {
+    use mosoo_core::types::{CANONICAL_SEPOLIA_MOSOO_INSTANCE, ETH_SEPOLIA_CHAIN_ID};
+
+    let mut ledger = Erc20Ledger::new();
+    let token = [0x11; 20];
+    let alice = [0x22; 32];
+    let bob = [0x33; 32];
+
+    ledger.accounts.insert(
+        (token, alice),
+        Erc20Account {
+            token,
+            owner: alice,
+            balance: 1_000,
+            deposit_count: 1,
+            burn_count: 0,
+        },
+    );
+    ledger.accounts.insert(
+        (token, bob),
+        Erc20Account {
+            token,
+            owner: bob,
+            balance: u128::MAX - 10,
+            deposit_count: 1,
+            burn_count: 0,
+        },
+    );
+    ledger.total_supplies.insert(token, u128::MAX);
+
+    // 1. Zero recipient rejected without balance mutation
+    assert_eq!(
+        ledger.transfer_tokens(&token, &alice, &[0u8; 32], 100),
+        Err(ReceiverError::ZeroAddress)
+    );
+    assert_eq!(ledger.get_balance(&token, &alice), 1_000);
+
+    // 2. Recipient overflow must fail BEFORE debiting sender
+    assert_eq!(
+        ledger.transfer_tokens(&token, &alice, &bob, 100),
+        Err(ReceiverError::Overflow)
+    );
+    assert_eq!(ledger.get_balance(&token, &alice), 1_000);
+    assert_eq!(ledger.get_balance(&token, &bob), u128::MAX - 10);
+
+    // 3. Burn zero eth_recipient rejected
+    assert_eq!(
+        ledger.burn_tokens(ETH_SEPOLIA_CHAIN_ID, &token, &alice, 50, &[0u8; 20], 10),
+        Err(ReceiverError::ZeroAddress)
+    );
+    assert_eq!(ledger.get_balance(&token, &alice), 1_000);
+
+    // 4. Shielded burn tracks burn_nullifier and blocks duplicate burn_secret replay
+    let burn_secret = [0x77; 32];
+    let burn_nullifier = ledger
+        .burn_shielded_tokens(
+            ETH_SEPOLIA_CHAIN_ID,
+            &CANONICAL_SEPOLIA_MOSOO_INSTANCE,
+            &token,
+            &alice,
+            400,
+            &burn_secret,
+        )
+        .expect("first shielded burn succeeds");
+    assert_ne!(burn_nullifier, [0u8; 32]);
+    assert_eq!(ledger.get_balance(&token, &alice), 600);
+
+    let replay_err = ledger.burn_shielded_tokens(
+        ETH_SEPOLIA_CHAIN_ID,
+        &CANONICAL_SEPOLIA_MOSOO_INSTANCE,
+        &token,
+        &alice,
+        400,
+        &burn_secret,
+    );
+    assert_eq!(replay_err, Err(ReceiverError::ShieldedBurnAlreadySpent));
+    assert_eq!(ledger.get_balance(&token, &alice), 600);
+
+    // 5. policy_matches ignores dynamic trusted_heads while flagging locker tampering
+    let mut updated_cfg = ledger.config.clone();
+    updated_cfg.register_trusted_head(ETH_SEPOLIA_CHAIN_ID, 99_999_999);
+    assert!(ledger.config.policy_matches(&updated_cfg));
+    updated_cfg.register_trusted_locker(ETH_SEPOLIA_CHAIN_ID, [0xfe; 20]);
+    assert!(!ledger.config.policy_matches(&updated_cfg));
+}
+
+#[test]
+fn test_mint_deposit_authenticated_store_rejects_unbacked_storage_proof() {
+    use alloy_primitives::{Address, B256, U256};
+    use mosoo_core::inclusion::test_helpers::build_test_storage_proof;
+    use mosoo_core::inclusion::{ProofTarget, StateProof};
+    use mosoo_core::types::{
+        AccountStore, HeaderRecord, InstanceAccount, Predicate, ProgramAccountStore, SyncCommittee,
+        TrustedBridgeConfig, CANONICAL_SEPOLIA_INSTANCE_ID, CANONICAL_SEPOLIA_MOSOO_LOCKER,
+        ETH_SEPOLIA_CHAIN_ID, MOSOO_PROGRAM_ID,
+    };
+
+    let mut store = ProgramAccountStore::new();
+    let mut cfg = TrustedBridgeConfig::canonical();
+    let token = [0x1c; 20];
+    cfg.allow_token(ETH_SEPOLIA_CHAIN_ID, token);
+
+    let instance_id = CANONICAL_SEPOLIA_INSTANCE_ID;
+    let mut instance = InstanceAccount {
+        instance_id,
+        network_config: None,
+        chain_id: ETH_SEPOLIA_CHAIN_ID,
+        current_header_hash: [0x55; 32],
+        current_state_root: [0x66; 32],
+        current_slot: 11_500_000,
+        current_sync_committee: SyncCommittee {
+            pubkeys: vec![vec![0u8; 48]; 512],
+            aggregate_pubkey: vec![0u8; 48],
+        },
+        next_sync_committee: None,
+        bootstrap_slot: 11_490_000,
+        bootstrap_header_hash: cfg
+            .get_trusted_checkpoint(ETH_SEPOLIA_CHAIN_ID)
+            .expect("sepolia checkpoint"),
+        initialized: true,
+        current_execution_block_hash: [0x77; 32],
+        current_execution_state_root: [0u8; 32],
+        current_receipts_root: [0x88; 32],
+    };
+
+    let slot = B256::from([0x01; 32]);
+    let mut val_be = [0u8; 32];
+    val_be[24..32].copy_from_slice(&500u64.to_be_bytes());
+    let (state_root, account_proof, account_rlp, storage_proof, storage_rlp) =
+        build_test_storage_proof(Address::from(token), slot, val_be);
+    instance.current_execution_state_root = state_root.0;
+
+    let header = HeaderRecord {
+        chain_id: ETH_SEPOLIA_CHAIN_ID,
+        slot: instance.current_slot,
+        beacon_block_root: instance.current_header_hash,
+        execution_block_hash: instance.current_execution_block_hash,
+        execution_state_root: state_root.0,
+        receipts_root: instance.current_receipts_root,
+    };
+
+    let inst_pda = instance.pda_address();
+    let hdr_pda = header.pda_address();
+    cfg.register_trusted_instance(ETH_SEPOLIA_CHAIN_ID, inst_pda);
+    cfg.register_trusted_head(ETH_SEPOLIA_CHAIN_ID, instance.current_slot);
+    cfg.save_to_store(&mut store).unwrap();
+
+    store
+        .try_set_account_with_owner(
+            &inst_pda,
+            serde_json::to_vec(&instance).unwrap(),
+            MOSOO_PROGRAM_ID,
+        )
+        .unwrap();
+    store
+        .try_set_account_with_owner(
+            &hdr_pda,
+            serde_json::to_vec(&header).unwrap(),
+            MOSOO_PROGRAM_ID,
+        )
+        .unwrap();
+
+    let mut ledger = Erc20Ledger::new();
+    ledger.config = cfg;
+    let mut nullifiers = NullifierSet::new();
+
+    let proof = StateProof {
+        target: ProofTarget::StorageSlot {
+            contract: Address::from(token),
+            slot,
+        },
+        account_proof,
+        storage_proof: Some(storage_proof),
+        receipt_proof: None,
+        account_value: Some(account_rlp),
+        storage_value: Some(storage_rlp),
+        receipt_value: None,
+    };
+
+    let args = AtomicErc20ClaimArgsU256 {
+        instance,
+        header,
+        header_history_branch: None,
+        historical_execution_proof: None,
+        proof,
+        predicate: Predicate::AtLeast { min: [0u8; 32] },
+        expected_deposit_contract: CANONICAL_SEPOLIA_MOSOO_LOCKER,
+        expected_token_contract: token,
+        expected_sender: None,
+        recipient: [0x99; 32],
+        min_amount: U256::from(1u64),
+    };
+
+    let res = ledger.mint_deposit_authenticated_store_u256(
+        &mut store,
+        &inst_pda,
+        Some(&hdr_pda),
+        args,
+        &mut nullifiers,
+    );
+    assert_eq!(res, Err(ReceiverError::DepositBackingRequired));
+}

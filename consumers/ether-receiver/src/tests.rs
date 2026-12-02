@@ -1763,3 +1763,75 @@ fn test_meth_ledger_authenticated_pda_mint_succeeds_and_fabricated_rejected() {
         ledger.mint_deposit_authenticated_pda_u256(&authentic, deposit_contract, &mut nullifiers);
     assert_eq!(replay, Err(EtherReceiverError::AlreadyClaimed));
 }
+
+#[test]
+fn test_meth_burn_shielded_replay_and_transfer_overflow_preserves_balances() {
+    use mosoo_core::types::{CANONICAL_SEPOLIA_MOSOO_INSTANCE, ETH_SEPOLIA_CHAIN_ID};
+
+    let mut ledger = MethLedger::new();
+    let alice = [0x22; 32];
+    let bob = [0x33; 32];
+
+    ledger.accounts.insert(
+        alice,
+        MethAccount {
+            owner: alice,
+            balance_wei: 1_000,
+            deposit_count: 1,
+            burn_count: 0,
+        },
+    );
+    ledger.accounts.insert(
+        bob,
+        MethAccount {
+            owner: bob,
+            balance_wei: u128::MAX - 10,
+            deposit_count: 1,
+            burn_count: 0,
+        },
+    );
+    ledger.total_supply_wei = u128::MAX;
+
+    assert_eq!(
+        ledger.transfer_meth(&alice, &[0u8; 32], 100),
+        Err(EtherReceiverError::ZeroAddress)
+    );
+    assert_eq!(
+        ledger.transfer_meth(&alice, &bob, 100),
+        Err(EtherReceiverError::Overflow)
+    );
+    assert_eq!(ledger.get_balance(&alice), 1_000);
+    assert_eq!(ledger.get_balance(&bob), u128::MAX - 10);
+
+    assert_eq!(
+        ledger.burn_meth(ETH_SEPOLIA_CHAIN_ID, &alice, 50, &[0u8; 20], 10),
+        Err(EtherReceiverError::ZeroAddress)
+    );
+    assert_eq!(ledger.get_balance(&alice), 1_000);
+
+    let burn_secret = [0x88; 32];
+    let burn_nullifier = ledger
+        .burn_shielded_meth(
+            ETH_SEPOLIA_CHAIN_ID,
+            &CANONICAL_SEPOLIA_MOSOO_INSTANCE,
+            &alice,
+            400,
+            &burn_secret,
+        )
+        .expect("first shielded mETH burn succeeds");
+    assert_ne!(burn_nullifier, [0u8; 32]);
+    assert_eq!(ledger.get_balance(&alice), 600);
+
+    let replay_err = ledger.burn_shielded_meth(
+        ETH_SEPOLIA_CHAIN_ID,
+        &CANONICAL_SEPOLIA_MOSOO_INSTANCE,
+        &alice,
+        400,
+        &burn_secret,
+    );
+    assert_eq!(
+        replay_err,
+        Err(EtherReceiverError::ShieldedBurnAlreadySpent)
+    );
+    assert_eq!(ledger.get_balance(&alice), 600);
+}
