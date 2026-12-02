@@ -28,7 +28,9 @@ fn default_vector_paths(chain_id: u64) -> [&'static str; 3] {
     }
 }
 
-fn parse_update_summary(content: &str) -> anyhow::Result<(u64, u64, u64, String, String, String)> {
+pub(crate) fn parse_update_summary(
+    content: &str,
+) -> anyhow::Result<(u64, u64, u64, String, String, String)> {
     let val: serde_json::Value = serde_json::from_str(content)
         .map_err(|e| anyhow::anyhow!("Failed to parse update JSON: {}", e))?;
 
@@ -106,6 +108,9 @@ fn parse_update_summary(content: &str) -> anyhow::Result<(u64, u64, u64, String,
             .get("total_validators")
             .and_then(|v| v.as_u64())
             .ok_or_else(|| anyhow::anyhow!("Missing 'total_validators' in update JSON payload"))?;
+        if total == 0 {
+            anyhow::bail!("total_validators cannot be 0");
+        }
         return Ok((
             slot,
             part,
@@ -158,21 +163,30 @@ pub(crate) fn run_dry_run(chain_id: u64, update_file: Option<&str>) -> anyhow::R
         .map_err(|e| anyhow::anyhow!("Failed to read update file {}: {}", resolved_path, e))?;
     let (finalized_slot, part_count, total_validators, state_root, block_hash, receipts_root) =
         parse_update_summary(&content)?;
+    if total_validators == 0 {
+        anyhow::bail!("total_validators cannot be 0");
+    }
     println!();
 
     println!("[*] Step 1/3: Participation & BLS Key Aggregation (BeginUpdate)");
+    let threshold = ((total_validators as u128 * 2).div_ceil(3)) as u64;
     let pct = (part_count as f64 / total_validators as f64) * 100.0;
     println!(
         "    Active Sync Committee:   {} / {} validators participated ({:.1}%)",
         part_count, total_validators, pct
     );
-    println!("    Threshold Required:      342 / 512 validators (66.7% supermajority)");
-    if part_count >= 342 {
+    println!(
+        "    Threshold Required:      {} / {} validators (66.7% supermajority)",
+        threshold, total_validators
+    );
+    if part_count >= threshold {
         println!("    Status:                  \x1b[1;32mPASSED (Quorum Satisfied)\x1b[0m");
     } else {
         anyhow::bail!(
-            "Quorum threshold not met: {} / 512 (required >= 342)",
-            part_count
+            "Quorum threshold not met: {} / {} (required >= {})",
+            part_count,
+            total_validators,
+            threshold
         );
     }
     println!("    r0vm 3.0.5 (v0.3.1):     2,558,057 cycles (see local_simulation.txt)");
@@ -230,6 +244,9 @@ pub(crate) fn run_submit_update(
     let (target_slot, participation_count, total_validators, _, _, _) =
         parse_update_summary(&file_content)?;
 
+    if total_validators == 0 {
+        anyhow::bail!("total_validators cannot be 0");
+    }
     println!("[*] Validating update integrity & consensus quorum...");
     println!("    Finalized Slot:      {}", target_slot);
     println!(
@@ -239,7 +256,7 @@ pub(crate) fn run_submit_update(
         (participation_count as f64 / total_validators as f64) * 100.0
     );
 
-    let threshold = (total_validators * 2).div_ceil(3);
+    let threshold = ((total_validators as u128 * 2).div_ceil(3)) as u64;
     if participation_count < threshold {
         anyhow::bail!(
             "Quorum failure: {} validators participated, but 2/3 supermajority threshold ({}) required",
@@ -318,7 +335,7 @@ pub(crate) fn run_submit_update(
         let json1: serde_json::Value = resp1
             .json()
             .map_err(|e| anyhow::anyhow!("Failed to parse BeginUpdate response: {e}"))?;
-        if let Some(err) = json1.get("error") {
+        if let Some(err) = json1.get("error").filter(|v| !v.is_null()) {
             anyhow::bail!("LEZ sequencer error on BeginUpdate: {err}");
         }
         let tx1_id = json1
@@ -370,7 +387,7 @@ pub(crate) fn run_submit_update(
         let json2: serde_json::Value = resp2
             .json()
             .map_err(|e| anyhow::anyhow!("Failed to parse MillerUpdate response: {e}"))?;
-        if let Some(err) = json2.get("error") {
+        if let Some(err) = json2.get("error").filter(|v| !v.is_null()) {
             anyhow::bail!("LEZ sequencer error on MillerUpdate: {err}");
         }
         let tx2_id = json2
@@ -422,7 +439,7 @@ pub(crate) fn run_submit_update(
         let json3: serde_json::Value = resp3
             .json()
             .map_err(|e| anyhow::anyhow!("Failed to parse FinishUpdate response: {e}"))?;
-        if let Some(err) = json3.get("error") {
+        if let Some(err) = json3.get("error").filter(|v| !v.is_null()) {
             anyhow::bail!("LEZ sequencer error on FinishUpdate: {err}");
         }
         let tx3_id = json3
@@ -625,15 +642,22 @@ pub(crate) fn run_verify_checkpoint(
                 let slot = beacon_hdr
                     .get("slot")
                     .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
-                    .unwrap_or(15_433_728);
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("Checkpoint {} missing 'slot' in header", target_path)
+                    })?;
                 let proposer_index = beacon_hdr
                     .get("proposer_index")
                     .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
                     .unwrap_or(0);
 
                 let parse_32 = |val: Option<&serde_json::Value>| -> anyhow::Result<[u8; 32]> {
-                    let s = val.and_then(|v| v.as_str()).unwrap_or("");
-                    let clean = s.trim_start_matches("0x");
+                    let s = val
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| anyhow::anyhow!("Missing 32-byte hex string"))?;
+                    let clean = s
+                        .strip_prefix("0x")
+                        .or_else(|| s.strip_prefix("0X"))
+                        .unwrap_or(s);
                     let b = hex::decode(clean)
                         .map_err(|e| anyhow::anyhow!("Invalid hex 32 bytes: {e}"))?;
                     if b.len() != 32 {
@@ -665,31 +689,26 @@ pub(crate) fn run_verify_checkpoint(
                         )
                     })?;
 
-                let branch: Vec<[u8; 32]> = if let Some(br_arr) = data
+                let br_arr = data
                     .get("current_sync_committee_branch")
                     .and_then(|v| v.as_array())
-                {
-                    br_arr
-                        .iter()
-                        .filter_map(|item| item.as_str())
-                        .filter_map(|s| {
-                            let clean = s.trim_start_matches("0x");
-                            let b = hex::decode(clean).ok()?;
-                            if b.len() == 32 {
-                                let mut arr = [0u8; 32];
-                                arr.copy_from_slice(&b);
-                                Some(arr)
-                            } else {
-                                None
-                            }
-                        })
-                        .collect()
-                } else {
-                    let _leaf = mosoo_core::crypto::hash_tree_root_sync_committee(&committee)?;
-                    let gindex = mosoo_core::crypto::current_sync_committee_gindex(chain_id, slot);
-                    let depth = (63 - gindex.leading_zeros()) as usize;
-                    vec![[0u8; 32]; depth]
-                };
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "Checkpoint file {} missing 'current_sync_committee_branch'",
+                            target_path
+                        )
+                    })?;
+                let mut branch = Vec::with_capacity(br_arr.len());
+                for (i, item) in br_arr.iter().enumerate() {
+                    branch.push(parse_32(Some(item)).map_err(|e| {
+                        anyhow::anyhow!(
+                            "Invalid sync committee branch node {} in {}: {}",
+                            i,
+                            target_path,
+                            e
+                        )
+                    })?);
+                }
                 (header, committee, branch, None, None)
             } else {
                 anyhow::bail!(
@@ -740,19 +759,26 @@ pub(crate) fn run_verify_checkpoint(
     let mut trusted_block_root = None;
     let mut is_independently_anchored = false;
     if let Some(root_hex) = trusted_block_root_hex {
-        let trimmed = root_hex.trim_start_matches("0x");
-        if let Ok(bytes) = hex::decode(trimmed) {
-            if bytes.len() == 32 {
-                let mut r = [0u8; 32];
-                r.copy_from_slice(&bytes);
-                trusted_block_root = Some(r);
-                is_independently_anchored = true;
-                println!(
-                    "  - Trust Anchor:              \x1b[1;32m[INDEPENDENTLY PINNED ROOT: 0x{}]\x1b[0m",
-                    hex::encode(r)
-                );
-            }
+        let trimmed = root_hex
+            .strip_prefix("0x")
+            .or_else(|| root_hex.strip_prefix("0X"))
+            .unwrap_or(root_hex);
+        let bytes = hex::decode(trimmed)
+            .map_err(|e| anyhow::anyhow!("Invalid --trusted-block-root hex: {e}"))?;
+        if bytes.len() != 32 {
+            anyhow::bail!(
+                "Invalid --trusted-block-root length: expected 32 bytes, got {}",
+                bytes.len()
+            );
         }
+        let mut r = [0u8; 32];
+        r.copy_from_slice(&bytes);
+        trusted_block_root = Some(r);
+        is_independently_anchored = true;
+        println!(
+            "  - Trust Anchor:              \x1b[1;32m[INDEPENDENTLY PINNED ROOT: 0x{}]\x1b[0m",
+            hex::encode(r)
+        );
     }
 
     let mut verified_live_head_slot = trusted_head_slot;

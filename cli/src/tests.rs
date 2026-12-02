@@ -305,3 +305,40 @@ fn test_cli_demo_verify_checkpoint_succeeds() {
 fn test_cli_submit_update_dry_run_executes_cleanly() {
     assert!(run_submit_update(1, None, "http://127.0.0.1:8545", None).is_ok());
 }
+
+#[test]
+fn test_cli_rejects_zero_validators_malformed_owner_and_bad_block_root() {
+    // 1. Zero total_validators must fail cleanly instead of dividing by zero
+    let zero_upd =
+        r#"{"update":{"finalized_slot":100,"participation_count":0,"total_validators":0}}"#;
+    let err_zero = crate::consensus::parse_update_summary(zero_upd);
+    assert!(err_zero.is_err());
+
+    // 2. Short/malformed --owner in deposit mode must return Err cleanly (never slice panic)
+    let bad_owner_args = AttestArgs {
+        chain_id: 1,
+        address_str: "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        owner_str: Some("0x1234"),
+        mapping_slot: 0,
+        tx_hash: None,
+        demo: true,
+        allow_unfinalized: false,
+        slot: 15_433_760,
+        target: "deposit",
+        min_value: 1,
+        rpc_url: None,
+        logos_core_rpc: None,
+        dry_run: true,
+        privacy_mode: "public",
+        privacy_salt: None,
+        bootstrap_file: None,
+        beacon_rpc: None,
+        sequencer_url: None,
+        broadcast: false,
+    };
+    assert!(run_attest(bad_owner_args).is_err());
+
+    // 3. Invalid --trusted-block-root must fail closed even in demo verify-checkpoint mode
+    let bad_root_res = run_verify_checkpoint(1, None, 15_433_728, Some("0x1234"), None, true);
+    assert!(bad_root_res.is_err());
+}

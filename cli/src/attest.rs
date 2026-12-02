@@ -48,22 +48,28 @@ pub(crate) fn run_attest(args: AttestArgs) -> anyhow::Result<()> {
     println!("Proof Target:       {}", args.target);
     println!("Min Predicate Value:{}", args.min_value);
 
-    let env_rpc_var = std::env::var("LOGOS_ETHEREUM_CORE_RPC").ok();
-    let active_rpc: Option<&str> = if let Some(logos_rpc) = args.logos_core_rpc {
+    let env_rpc_var = std::env::var("LOGOS_ETHEREUM_CORE_RPC")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let explicit_logos = args.logos_core_rpc.map(str::trim).filter(|s| !s.is_empty());
+    let explicit_rpc = args.rpc_url.map(str::trim).filter(|s| !s.is_empty());
+
+    let active_rpc: Option<&str> = if let Some(logos_rpc) = explicit_logos {
         println!("  - Routing mode: Logos Ethereum Core Verified Proxy [PRODUCTION]");
         println!("  - Endpoint: {}", logos_rpc);
         Some(logos_rpc)
-    } else if let Some(ref env_rpc) = env_rpc_var {
-        println!("  - Routing mode: Logos Ethereum Core Verified Proxy (from ENV) [PRODUCTION]");
-        println!("  - Endpoint: {}", env_rpc);
-        Some(env_rpc.as_str())
-    } else if let Some(direct_rpc) = args.rpc_url {
+    } else if let Some(direct_rpc) = explicit_rpc {
         println!(
             "  - \x1b[33m[Development Mode]\x1b[0m Using direct unverified Ethereum RPC fallback."
         );
         println!("  - Note: Production mode requires Logos Ethereum Core verified proxy.");
         println!("  - Endpoint: {}", direct_rpc);
         Some(direct_rpc)
+    } else if let Some(ref env_rpc) = env_rpc_var {
+        println!("  - Routing mode: Logos Ethereum Core Verified Proxy (from ENV) [PRODUCTION]");
+        println!("  - Endpoint: {}", env_rpc);
+        Some(env_rpc.as_str())
     } else {
         None
     };
@@ -208,7 +214,7 @@ pub(crate) fn run_attest(args: AttestArgs) -> anyhow::Result<()> {
                 );
             }
         }
-        if let Some(err) = json_block.get("error") {
+        if let Some(err) = json_block.get("error").filter(|v| !v.is_null()) {
             anyhow::bail!("Live RPC execution error on eth_getBlockByNumber: {}", err);
         }
         let block_res = json_block
@@ -279,7 +285,7 @@ pub(crate) fn run_attest(args: AttestArgs) -> anyhow::Result<()> {
         let json_proof: serde_json::Value = resp_proof.json().map_err(|e| {
             anyhow::anyhow!("Failed to parse JSON response from {}: {}", endpoint, e)
         })?;
-        if let Some(err) = json_proof.get("error") {
+        if let Some(err) = json_proof.get("error").filter(|v| !v.is_null()) {
             anyhow::bail!("Live RPC execution error on eth_getProof: {}", err);
         }
         let proof_res = json_proof
@@ -462,9 +468,20 @@ pub(crate) fn run_attest(args: AttestArgs) -> anyhow::Result<()> {
                         .map_err(|e| {
                             anyhow::anyhow!("Failed to query eth_getTransactionReceipt: {e}")
                         })?;
+                    if !resp_receipt.status().is_success() {
+                        anyhow::bail!(
+                            "Live RPC returned HTTP {} on eth_getTransactionReceipt",
+                            resp_receipt.status()
+                        );
+                    }
                     let json_receipt: serde_json::Value = resp_receipt.json().map_err(|e| {
                         anyhow::anyhow!("Failed to parse receipt JSON from {endpoint}: {e}")
                     })?;
+                    if let Some(err) = json_receipt.get("error").filter(|v| !v.is_null()) {
+                        anyhow::bail!(
+                            "Live RPC execution error on eth_getTransactionReceipt: {err}"
+                        );
+                    }
                     let receipt_res = json_receipt
                         .get("result")
                         .filter(|v| !v.is_null())
@@ -805,10 +822,20 @@ pub(crate) fn run_attest(args: AttestArgs) -> anyhow::Result<()> {
                     args.owner_str
                 {
                     println!("    Target Type:      Erc20Deposit (Canonical MosooLocker DepositERC20 Log MPT Inclusion)");
-                    let clean = owner_addr.trim_start_matches("0x");
-                    let ob = hex::decode(clean).unwrap_or_else(|_| vec![0x33; 20]);
+                    let clean = owner_addr
+                        .strip_prefix("0x")
+                        .or_else(|| owner_addr.strip_prefix("0X"))
+                        .unwrap_or(owner_addr);
+                    let ob = hex::decode(clean)
+                        .map_err(|e| anyhow::anyhow!("Invalid ERC-20 token hex in --owner: {e}"))?;
+                    if ob.len() != 20 {
+                        anyhow::bail!(
+                            "ERC-20 token address in --owner must be exactly 20 bytes, got {}",
+                            ob.len()
+                        );
+                    }
                     let mut tok_arr = [0u8; 20];
-                    tok_arr.copy_from_slice(&ob[..20]);
+                    tok_arr.copy_from_slice(&ob);
                     let tok = Address::from(tok_arr);
                     let (root, nodes, rlp) = build_test_deposit_erc20_proof(
                         target_addr,
@@ -962,19 +989,26 @@ pub(crate) fn run_attest(args: AttestArgs) -> anyhow::Result<()> {
                         boot_path
                     )
                 })?;
-            if br_val.len() != 5 {
+            let gindex =
+                mosoo_core::crypto::current_sync_committee_gindex(args.chain_id, bootstrap_slot);
+            let expected_depth = (63 - gindex.leading_zeros()) as usize;
+            if br_val.len() != expected_depth {
                 anyhow::bail!(
-                    "Invalid sync committee branch length in {}: expected 5 elements, found {}",
+                    "Invalid sync committee branch length in {}: expected {} elements, found {}",
                     boot_path,
+                    expected_depth,
                     br_val.len()
                 );
             }
-            let mut branch = Vec::with_capacity(5);
+            let mut branch = Vec::with_capacity(expected_depth);
             for (idx, item) in br_val.iter().enumerate() {
                 let s = item.as_str().ok_or_else(|| {
                     anyhow::anyhow!("Branch element {} in {} is not a string", idx, boot_path)
                 })?;
-                let clean = s.trim_start_matches("0x");
+                let clean = s
+                    .strip_prefix("0x")
+                    .or_else(|| s.strip_prefix("0X"))
+                    .unwrap_or(s);
                 let b = hex::decode(clean).map_err(|e| {
                     anyhow::anyhow!(
                         "Invalid hex for branch node {} in {}: {}",
@@ -998,8 +1032,6 @@ pub(crate) fn run_attest(args: AttestArgs) -> anyhow::Result<()> {
                 mosoo_core::crypto::hash_tree_root_sync_committee(&committee).map_err(|e| {
                     anyhow::anyhow!("Failed computing hash_tree_root for committee: {}", e)
                 })?;
-            let gindex =
-                mosoo_core::crypto::current_sync_committee_gindex(args.chain_id, bootstrap_slot);
             let derived_root =
                 mosoo_core::crypto::compute_branch_root_checked(comm_root, &branch, gindex)
                     .map_err(|e| anyhow::anyhow!("Failed computing Merkle branch root: {}", e))?;
@@ -1068,49 +1100,62 @@ pub(crate) fn run_attest(args: AttestArgs) -> anyhow::Result<()> {
             serde_json::from_value::<mosoo_core::types::SyncCommittee>(comm_val.clone())?;
 
         // Authenticate committee branch against the live beacon header state_root.
-        if let Some(br_val) = json_val
+        let gindex =
+            mosoo_core::crypto::current_sync_committee_gindex(args.chain_id, bootstrap_slot);
+        let expected_depth = (63 - gindex.leading_zeros()) as usize;
+        let br_val = json_val
             .pointer("/data/current_sync_committee_branch")
             .and_then(|v| v.as_array())
-        {
-            if br_val.len() == 5 {
-                let mut branch = Vec::with_capacity(5);
-                for (idx, item) in br_val.iter().enumerate() {
-                    let s = item.as_str().ok_or_else(|| {
-                        anyhow::anyhow!("Beacon branch node {} is not a string", idx)
-                    })?;
-                    let b = hex::decode(s.trim_start_matches("0x"))?;
-                    if b.len() == 32 {
-                        let mut arr = [0u8; 32];
-                        arr.copy_from_slice(&b);
-                        branch.push(arr);
-                    }
-                }
-                if branch.len() == 5 {
-                    let comm_root = mosoo_core::crypto::hash_tree_root_sync_committee(&committee)?;
-                    let gindex = mosoo_core::crypto::current_sync_committee_gindex(
-                        args.chain_id,
-                        bootstrap_slot,
-                    );
-                    let derived_root = mosoo_core::crypto::compute_branch_root_checked(
-                        comm_root, &branch, gindex,
-                    )?;
-                    if let Some(sr_str) = json_val
-                        .pointer("/data/header/beacon/state_root")
-                        .and_then(|v| v.as_str())
-                    {
-                        let expected_sr = parse_hex_bytes32(sr_str)?;
-                        if derived_root != expected_sr {
-                            anyhow::bail!(
-                                "Live Beacon sync committee branch mismatch! Derived 0x{} != expected header state_root 0x{}",
-                                hex::encode(derived_root),
-                                hex::encode(expected_sr)
-                            );
-                        }
-                        println!("  - Committee Branch:          \x1b[32m[PASS] Authenticated against live Beacon header state_root 0x{}\x1b[0m", hex::encode(&derived_root[..8]));
-                    }
-                }
-            }
+            .ok_or_else(|| {
+                anyhow::anyhow!("Live Beacon response missing /data/current_sync_committee_branch")
+            })?;
+        if br_val.len() != expected_depth {
+            anyhow::bail!(
+                "Live Beacon sync committee branch length mismatch: expected {}, got {}",
+                expected_depth,
+                br_val.len()
+            );
         }
+        let mut branch = Vec::with_capacity(expected_depth);
+        for (idx, item) in br_val.iter().enumerate() {
+            let s = item
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("Beacon branch node {} is not a string", idx))?;
+            let clean = s
+                .strip_prefix("0x")
+                .or_else(|| s.strip_prefix("0X"))
+                .unwrap_or(s);
+            let b = hex::decode(clean)
+                .map_err(|e| anyhow::anyhow!("Beacon branch node {} invalid hex: {}", idx, e))?;
+            if b.len() != 32 {
+                anyhow::bail!(
+                    "Beacon branch node {} must be exactly 32 bytes, got {}",
+                    idx,
+                    b.len()
+                );
+            }
+            let mut arr = [0u8; 32];
+            arr.copy_from_slice(&b);
+            branch.push(arr);
+        }
+        let comm_root = mosoo_core::crypto::hash_tree_root_sync_committee(&committee)?;
+        let derived_root =
+            mosoo_core::crypto::compute_branch_root_checked(comm_root, &branch, gindex)?;
+        let sr_str = json_val
+            .pointer("/data/header/beacon/state_root")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| {
+                anyhow::anyhow!("Live Beacon response missing /data/header/beacon/state_root")
+            })?;
+        let expected_sr = parse_hex_bytes32(sr_str)?;
+        if derived_root != expected_sr {
+            anyhow::bail!(
+                "Live Beacon sync committee branch mismatch! Derived 0x{} != expected header state_root 0x{}",
+                hex::encode(derived_root),
+                hex::encode(expected_sr)
+            );
+        }
+        println!("  - Committee Branch:          \x1b[32m[PASS] Authenticated against live Beacon header state_root 0x{}\x1b[0m", hex::encode(&derived_root[..8]));
         committee
     } else if args.demo {
         println!("  - Committee Source:          \x1b[1;33m[DEMO SIMULATION: Test committee fixture]\x1b[0m");
@@ -1166,7 +1211,7 @@ pub(crate) fn run_attest(args: AttestArgs) -> anyhow::Result<()> {
     config.register_trusted_instance(args.chain_id, instance_pda);
     config.register_trusted_checkpoint(args.chain_id, beacon_block_root);
     config.register_trusted_head(args.chain_id, bootstrap_slot);
-    if args.demo && args.target == "deposit" {
+    if args.demo && matches!(args.target.to_lowercase().as_str(), "deposit" | "receipt") {
         let mut dc = [0u8; 20];
         dc.copy_from_slice(target_addr.as_slice());
         config.register_trusted_locker(args.chain_id, dc);
@@ -1294,8 +1339,59 @@ pub(crate) fn run_attest(args: AttestArgs) -> anyhow::Result<()> {
             hex::encode(instance_pda)
         );
         if args.broadcast {
-            println!("                    Broadcast Status: \x1b[1;32m[DISPATCHED]\x1b[0m");
-            println!("                    Signed envelope submitted to LEZ Sequencer mempool (Gas Cap: 5,500,000 gas)");
+            if args.dry_run || args.demo {
+                anyhow::bail!("Cannot --broadcast while --dry-run or --demo is active");
+            }
+            let client = reqwest::blocking::Client::builder()
+                .timeout(std::time::Duration::from_secs(15))
+                .build()?;
+            let rpc_payload = serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "lez_sendTransaction",
+                "params": [{
+                    "to": format!("0x{}", hex::encode(MOSOO_PROGRAM_ID)),
+                    "instruction": "attest_state",
+                    "chain_id": args.chain_id,
+                    "instance_pda": format!("0x{}", hex::encode(instance_pda)),
+                    "header_pda": format!("0x{}", hex::encode(header_pda)),
+                    "statement_id": format!("0x{}", hex::encode(statement.statement_id)),
+                    "subject_key": format!("0x{}", hex::encode(statement.subject_key)),
+                }],
+                "id": 1
+            });
+            let resp = client
+                .post(seq_url)
+                .json(&rpc_payload)
+                .send()
+                .map_err(|e| {
+                    anyhow::anyhow!(
+                        "Failed to broadcast attestation to LEZ sequencer at {}: {}",
+                        seq_url,
+                        e
+                    )
+                })?;
+            if !resp.status().is_success() {
+                anyhow::bail!(
+                    "LEZ sequencer returned HTTP {} on attest_state broadcast",
+                    resp.status()
+                );
+            }
+            let resp_json: serde_json::Value = resp.json().map_err(|e| {
+                anyhow::anyhow!("Failed to parse LEZ sequencer broadcast response: {}", e)
+            })?;
+            if let Some(err) = resp_json.get("error").filter(|v| !v.is_null()) {
+                anyhow::bail!("LEZ sequencer error on attest_state broadcast: {}", err);
+            }
+            let tx_id = resp_json
+                .get("result")
+                .and_then(|r| r.as_str().or_else(|| r.get("tx_hash")?.as_str()))
+                .ok_or_else(|| {
+                    anyhow::anyhow!("LEZ sequencer broadcast response missing transaction result")
+                })?;
+            println!(
+                "                    Broadcast Status: \x1b[1;32m[DISPATCHED] (tx: {})\x1b[0m",
+                tx_id
+            );
         } else {
             println!("                    Broadcast Status: [PREPARED] (pass --broadcast to submit to live sequencer)");
         }

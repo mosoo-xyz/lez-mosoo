@@ -761,3 +761,42 @@ fn test_daemon_health_and_metrics_endpoints() {
     let (status_404, _) = state.render_http_response("/other");
     assert_eq!(status_404, "404 Not Found");
 }
+
+#[test]
+fn test_daemon_empty_proxy_fallback_strip_0x_and_multi_period_selection() {
+    let mut cli = Cli {
+        eth_consensus_rpc: "https://beacon.example.com/".to_string(),
+        eth_execution_rpc: "https://exec.example.com".to_string(),
+        eth_chain_id: 1,
+        lez_rpc_url: "http://127.0.0.1:8545".to_string(),
+        lez_private_key: None,
+        logos_ethereum_core_rpc: Some("   ".to_string()),
+        poll_interval_secs: 60,
+        log_level: "info".to_string(),
+        log_format: "json".to_string(),
+        health_port: None,
+    };
+    // Whitespace or empty LOGOS_ETHEREUM_CORE_RPC falls back to direct Beacon URL
+    assert_eq!(
+        derive_consensus_url(&cli, "headers/finalized"),
+        "https://beacon.example.com/eth/v1/beacon/headers/finalized"
+    );
+    cli.logos_ethereum_core_rpc = Some("https://ethereum-core.logos.co/".to_string());
+    assert_eq!(
+        derive_consensus_url(&cli, "headers/finalized"),
+        "https://ethereum-core.logos.co/v1/ethereum-core/consensus/headers/finalized"
+    );
+
+    // Uppercase and leading-zero hex decoding must not strip significant '0's
+    let zero_leading = "0X000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+    let decoded = hex_to_32(zero_leading).expect("0X-prefixed zero-leading hash must decode");
+    assert_eq!(decoded[0], 0x00);
+    assert_eq!(decoded[1], 0x01);
+    assert_eq!(decoded[31], 0x1f);
+
+    // Multi-period updates selection picks the first update strictly advancing past min_slot
+    let vectors = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../vectors");
+    let raw = std::fs::read_to_string(vectors.join("sepolia/period_updates.json")).unwrap();
+    let parsed_all = parse_updates_json_for_slot(&raw, 0).expect("min_slot=0 selects first update");
+    assert!(parsed_all.finalized_header.slot > 0);
+}

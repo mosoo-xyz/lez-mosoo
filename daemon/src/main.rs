@@ -196,19 +196,53 @@ async fn serve_health_endpoint(
 ) -> std::io::Result<()> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
+    let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(64));
     info!(port = port, "Daemon health/metrics HTTP endpoint listening");
     loop {
-        let (mut socket, _) = listener.accept().await?;
+        let (mut socket, _) = match listener.accept().await {
+            Ok(conn) => conn,
+            Err(e) => {
+                warn!(error = %e, "Health listener accept error");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            }
+        };
+        let Ok(_permit) = semaphore.clone().try_acquire_owned() else {
+            drop(socket);
+            continue;
+        };
         let state = std::sync::Arc::clone(&state);
         tokio::spawn(async move {
-            let mut buf = [0u8; 1024];
-            let n = socket.read(&mut buf).await.unwrap_or(0);
-            let req = std::str::from_utf8(&buf[..n]).unwrap_or("");
-            let path = req
+            let _permit = _permit;
+            let mut req_buf = Vec::with_capacity(1024);
+            let mut chunk = [0u8; 512];
+            let read_res = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let n = socket.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    let take = n.min(4096usize.saturating_sub(req_buf.len()));
+                    req_buf.extend_from_slice(&chunk[..take]);
+                    if req_buf.windows(4).any(|w| w == b"\r\n\r\n")
+                        || req_buf.windows(2).any(|w| w == b"\n\n")
+                        || req_buf.len() >= 4096
+                    {
+                        break;
+                    }
+                }
+            })
+            .await;
+            if read_res.is_err() {
+                return;
+            }
+            let req = std::str::from_utf8(&req_buf).unwrap_or("");
+            let raw_path = req
                 .lines()
                 .next()
                 .and_then(|line| line.split_whitespace().nth(1))
                 .unwrap_or("/");
+            let path = raw_path.split('?').next().unwrap_or("/");
             let (status, body) = state.render_http_response(path);
             let ctype = if path == "/metrics" {
                 "text/plain; version=0.0.4"
@@ -219,7 +253,8 @@ async fn serve_health_endpoint(
                 "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             );
-            let _ = socket.write_all(resp.as_bytes()).await;
+            let _ = tokio::time::timeout(Duration::from_secs(5), socket.write_all(resp.as_bytes()))
+                .await;
         });
     }
 }
@@ -270,7 +305,8 @@ async fn daemon_loop(
         }
 
         let jitter = rand::thread_rng().gen_range(1.0_f64..=2.5_f64);
-        let wait = Duration::from_secs_f64(cli.poll_interval_secs as f64 * jitter);
+        let interval_secs = cli.poll_interval_secs.max(1);
+        let wait = Duration::from_secs_f64(interval_secs as f64 * jitter);
         info!(
             wait_secs = wait.as_secs(),
             "Sleeping until next poll interval"
@@ -290,20 +326,34 @@ pub async fn try_submit_update(
     cli: &Cli,
     client: &reqwest::Client,
 ) -> anyhow::Result<SubmitResult> {
+    if cli
+        .lez_private_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_none()
+    {
+        let lez_head_slot = fetch_lez_head_slot(cli, client).await?;
+        let eth_finalized_slot = fetch_eth_finalized_slot(cli, client).await?;
+        info!(
+            lez_slot = lez_head_slot,
+            eth_slot = eth_finalized_slot,
+            "LEZ_PRIVATE_KEY unset; running in read-only monitor mode (skipping submission)"
+        );
+        return Ok(SubmitResult::AlreadyUpToDate {
+            lez_slot: lez_head_slot,
+            eth_slot: eth_finalized_slot,
+        });
+    }
+
     // 1. Reliability guard: check if an unfinalized job from a previous crashed/restarted daemon is pending completion
-    match query_active_job(cli, client).await {
-        Ok(Some(open_job)) => {
-            info!(
-                job_nonce = open_job.job_nonce,
-                stage = %open_job.stage,
-                "Resuming uncompleted consensus job from prior session"
-            );
-            return resume_open_job(cli, client, open_job).await;
-        }
-        Ok(None) => {}
-        Err(e) => {
-            tracing::warn!("Active job query returned error (proceeding): {}", e);
-        }
+    if let Some(open_job) = query_active_job(cli, client).await? {
+        info!(
+            job_nonce = open_job.job_nonce,
+            stage = %open_job.stage,
+            "Resuming uncompleted consensus job from prior session"
+        );
+        return resume_open_job(cli, client, open_job).await;
     }
 
     let lez_head_slot = fetch_lez_head_slot(cli, client).await?;
@@ -323,8 +373,9 @@ pub async fn try_submit_update(
     );
 
     let update = fetch_light_client_update(cli, client, lez_head_slot, eth_finalized_slot).await?;
+    let submitted_slot = update.finalized_header.slot;
 
-    info!(slot = eth_finalized_slot, "Submitting Tx 1/3: BeginUpdate");
+    info!(slot = submitted_slot, "Submitting Tx 1/3: BeginUpdate");
     let job_nonce = match submit_begin(cli, client, &update).await {
         Ok(nonce) => nonce,
         Err(e) if e.to_string().contains("JobAlreadyOpen") => {
@@ -337,7 +388,7 @@ pub async fn try_submit_update(
                 return resume_open_job(cli, client, open_job).await;
             }
             return Ok(SubmitResult::JobAlreadyOpen {
-                slot: eth_finalized_slot,
+                slot: submitted_slot,
             });
         }
         Err(e) => return Err(e),
@@ -354,7 +405,7 @@ pub async fn try_submit_update(
     submit_finish(cli, client, job_nonce).await?;
 
     Ok(SubmitResult::Submitted {
-        slot: eth_finalized_slot,
+        slot: submitted_slot,
     })
 }
 
@@ -622,7 +673,7 @@ pub async fn fetch_lez_head_slot(cli: &Cli, client: &reqwest::Client) -> anyhow:
         .await
         .map_err(|e| anyhow::anyhow!("Failed to parse LEZ slot response: {}", e))?;
 
-    if let Some(err) = json.get("error") {
+    if let Some(err) = json.get("error").filter(|v| !v.is_null()) {
         anyhow::bail!("LEZ RPC returned error for lez_getInstanceSlot: {}", err);
     }
 
@@ -636,10 +687,15 @@ pub async fn fetch_lez_head_slot(cli: &Cli, client: &reqwest::Client) -> anyhow:
 }
 
 /// Derive the appropriate URL for consensus layer requests.
-/// When `logos_ethereum_core_rpc` is configured, routes through Logos Ethereum Core verified proxy.
+/// When `logos_ethereum_core_rpc` is non-empty, routes through Logos Ethereum Core verified proxy.
 /// Otherwise, falls back to direct Ethereum consensus RPC endpoints.
 pub fn derive_consensus_url(cli: &Cli, path_suffix: &str) -> String {
-    if let Some(ref proxy) = cli.logos_ethereum_core_rpc {
+    if let Some(proxy) = cli
+        .logos_ethereum_core_rpc
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         format!(
             "{}/v1/ethereum-core/consensus/{}",
             proxy.trim_end_matches('/'),
@@ -703,16 +759,24 @@ pub async fn fetch_light_client_update(
     let to_period = mosoo_core::types::compute_sync_committee_period(to_slot);
 
     if to_period > from_period {
+        let count = to_period
+            .saturating_sub(from_period)
+            .saturating_add(1)
+            .min(128);
         info!(
             from_period = from_period,
             to_period = to_period,
+            count = count,
             "Sync committee period boundary transition detected; querying /light_client/updates for next_sync_committee"
         );
         let url = derive_consensus_url(
             cli,
-            &format!("light_client/updates?start_period={}&count=1", from_period),
+            &format!(
+                "light_client/updates?start_period={}&count={}",
+                from_period, count
+            ),
         );
-        match fetch_updates_from_url(client, &url).await {
+        match fetch_updates_from_url(client, &url, from_slot).await {
             Ok(update) => return Ok(update),
             Err(e) => {
                 anyhow::bail!(
@@ -756,6 +820,7 @@ pub async fn fetch_light_client_update(
 async fn fetch_updates_from_url(
     client: &reqwest::Client,
     url: &str,
+    min_slot: u64,
 ) -> anyhow::Result<LightClientUpdate> {
     let resp = client.get(url).send().await.map_err(|e| {
         anyhow::anyhow!(
@@ -780,38 +845,54 @@ async fn fetch_updates_from_url(
             e
         )
     })?;
-    parse_updates_json(&raw_text)
+    parse_updates_json_for_slot(&raw_text, min_slot)
         .map_err(|e| anyhow::anyhow!("Failed to parse light client updates from {}: {}", url, e))
 }
 
-fn parse_update_items(items: Vec<UpdateItemWrapper>) -> anyhow::Result<LightClientUpdate> {
-    let first = items
-        .into_iter()
-        .next()
-        .ok_or_else(|| anyhow::anyhow!("Empty updates array returned by beacon node"))?;
-    let data = match first {
-        UpdateItemWrapper::Versioned { data, .. } => data,
-        UpdateItemWrapper::Direct(data) => data,
-    };
-    parse_beacon_update_data(data)
+fn parse_update_items_for_slot(
+    items: Vec<UpdateItemWrapper>,
+    min_slot: u64,
+) -> anyhow::Result<LightClientUpdate> {
+    if items.is_empty() {
+        anyhow::bail!("Empty updates array returned by beacon node");
+    }
+    let mut first_valid: Option<LightClientUpdate> = None;
+    for item in items {
+        let data = match item {
+            UpdateItemWrapper::Versioned { data, .. } => data,
+            UpdateItemWrapper::Direct(data) => data,
+        };
+        let parsed = parse_beacon_update_data(data)?;
+        if parsed.finalized_header.slot > min_slot {
+            return Ok(parsed);
+        }
+        if first_valid.is_none() {
+            first_valid = Some(parsed);
+        }
+    }
+    first_valid.ok_or_else(|| anyhow::anyhow!("Empty updates array returned by beacon node"))
 }
 
 /// Parse Beacon API `/eth/v1/beacon/light_client/updates` JSON accepting both bare JSON arrays
 /// (`[{version, data}, ...]`, standard Beacon REST API) and `{"data": [...]}` wrappers.
 pub fn parse_updates_json(raw: &str) -> anyhow::Result<LightClientUpdate> {
+    parse_updates_json_for_slot(raw, 0)
+}
+
+pub fn parse_updates_json_for_slot(raw: &str, min_slot: u64) -> anyhow::Result<LightClientUpdate> {
     let res: UpdatesApiResponse = serde_json::from_str(raw)?;
     let items = match res {
         UpdatesApiResponse::Array(items) => items,
         UpdatesApiResponse::Wrapped(wrapped) => wrapped.data,
     };
-    parse_update_items(items)
+    parse_update_items_for_slot(items, min_slot)
 }
 
 /// Parse Beacon API updates list response into a native Mosoo `LightClientUpdate`.
 pub fn parse_beacon_updates_response(
     res: LightClientUpdatesResponse,
 ) -> anyhow::Result<LightClientUpdate> {
-    parse_update_items(res.data)
+    parse_update_items_for_slot(res.data, 0)
 }
 
 /// Parse standard Beacon API finality update response into native Mosoo types.
@@ -838,16 +919,8 @@ pub fn parse_beacon_update_data(d: FinalityUpdateData) -> anyhow::Result<LightCl
     let attested = parse_header(&d.attested_header.beacon)?;
     let finalized = parse_header(&d.finalized_header.beacon)?;
 
-    let bits = hex::decode(
-        d.sync_aggregate
-            .sync_committee_bits
-            .trim_start_matches("0x"),
-    )?;
-    let sig = hex::decode(
-        d.sync_aggregate
-            .sync_committee_signature
-            .trim_start_matches("0x"),
-    )?;
+    let bits = hex::decode(strip_0x(&d.sync_aggregate.sync_committee_bits))?;
+    let sig = hex::decode(strip_0x(&d.sync_aggregate.sync_committee_signature))?;
 
     let mut finality_branch = Vec::with_capacity(d.finality_branch.len());
     for b in d.finality_branch {
@@ -864,7 +937,7 @@ pub fn parse_beacon_update_data(d: FinalityUpdateData) -> anyhow::Result<LightCl
                 fee_recipient: hex_to_20(&p.fee_recipient)?,
                 state_root: hex_to_32(&p.state_root)?,
                 receipts_root: hex_to_32(&p.receipts_root)?,
-                logs_bloom: hex::decode(p.logs_bloom.trim_start_matches("0x")).map_err(|e| {
+                logs_bloom: hex::decode(strip_0x(&p.logs_bloom)).map_err(|e| {
                     anyhow::anyhow!("Failed to parse execution payload logs_bloom hex: {e}")
                 })?,
                 prev_randao: hex_to_32(&p.prev_randao)?,
@@ -880,7 +953,7 @@ pub fn parse_beacon_update_data(d: FinalityUpdateData) -> anyhow::Result<LightCl
                 timestamp: p.timestamp.parse().map_err(|e| {
                     anyhow::anyhow!("Failed to parse execution payload timestamp: {e}")
                 })?,
-                extra_data: hex::decode(p.extra_data.trim_start_matches("0x")).map_err(|e| {
+                extra_data: hex::decode(strip_0x(&p.extra_data)).map_err(|e| {
                     anyhow::anyhow!("Failed to parse execution payload extra_data hex: {e}")
                 })?,
                 base_fee_per_gas: parse_base_fee_per_gas(&p.base_fee_per_gas)?,
@@ -941,14 +1014,14 @@ pub fn parse_beacon_update_data(d: FinalityUpdateData) -> anyhow::Result<LightCl
     let next_sync_committee = if let Some(nsc) = d.next_sync_committee {
         let mut pubkeys = Vec::with_capacity(nsc.pubkeys.len());
         for pk_str in nsc.pubkeys {
-            let pk = hex::decode(pk_str.trim_start_matches("0x"))
+            let pk = hex::decode(strip_0x(&pk_str))
                 .map_err(|e| anyhow::anyhow!("Invalid sync committee pubkey hex: {e}"))?;
             if pk.len() != 48 {
                 anyhow::bail!("Sync committee pubkey must be 48 bytes, got {}", pk.len());
             }
             pubkeys.push(pk);
         }
-        let agg_pk = hex::decode(nsc.aggregate_pubkey.trim_start_matches("0x"))
+        let agg_pk = hex::decode(strip_0x(&nsc.aggregate_pubkey))
             .map_err(|e| anyhow::anyhow!("Invalid aggregate pubkey hex: {e}"))?;
         if agg_pk.len() != 48 {
             anyhow::bail!("Aggregate pubkey must be 48 bytes, got {}", agg_pk.len());
@@ -972,7 +1045,7 @@ pub fn parse_beacon_update_data(d: FinalityUpdateData) -> anyhow::Result<LightCl
     };
 
     let execution_rlp = if let Some(rlp_str) = d.execution_rlp {
-        let rlp_bytes = hex::decode(rlp_str.trim_start_matches("0x"))
+        let rlp_bytes = hex::decode(strip_0x(&rlp_str))
             .map_err(|e| anyhow::anyhow!("Invalid execution RLP hex: {e}"))?;
         Some(rlp_bytes)
     } else {
@@ -1009,8 +1082,14 @@ fn parse_header(f: &BeaconHeaderFields) -> anyhow::Result<BeaconBlockHeader> {
     })
 }
 
+fn strip_0x(s: &str) -> &str {
+    s.strip_prefix("0x")
+        .or_else(|| s.strip_prefix("0X"))
+        .unwrap_or(s)
+}
+
 fn hex_to_32(s: &str) -> anyhow::Result<[u8; 32]> {
-    let bytes = hex::decode(s.trim_start_matches("0x"))?;
+    let bytes = hex::decode(strip_0x(s))?;
     if bytes.len() != 32 {
         anyhow::bail!("Expected 32 hex bytes, got {}", bytes.len());
     }
@@ -1020,7 +1099,7 @@ fn hex_to_32(s: &str) -> anyhow::Result<[u8; 32]> {
 }
 
 fn hex_to_20(s: &str) -> anyhow::Result<[u8; 20]> {
-    let bytes = hex::decode(s.trim_start_matches("0x"))?;
+    let bytes = hex::decode(strip_0x(s))?;
     if bytes.len() != 20 {
         anyhow::bail!("Expected 20 hex bytes, got {}", bytes.len());
     }
@@ -1106,7 +1185,7 @@ pub async fn submit_begin(
         .await
         .map_err(|e| anyhow::anyhow!("Failed to parse begin_update response: {}", e))?;
 
-    if let Some(err) = resp_json.get("error") {
+    if let Some(err) = resp_json.get("error").filter(|v| !v.is_null()) {
         let err_str = err.to_string();
         if err_str.contains("JobAlreadyOpen") || err_str.contains("already active") {
             anyhow::bail!("JobAlreadyOpen");
@@ -1196,7 +1275,7 @@ pub async fn submit_miller(
         .await
         .map_err(|e| anyhow::anyhow!("Failed to parse miller_update response: {}", e))?;
 
-    if let Some(err) = resp_json.get("error") {
+    if let Some(err) = resp_json.get("error").filter(|v| !v.is_null()) {
         anyhow::bail!("LEZ RPC execution error on miller_update: {}", err);
     }
 
@@ -1280,7 +1359,7 @@ pub async fn submit_finish(
         .await
         .map_err(|e| anyhow::anyhow!("Failed to parse finish_update response: {}", e))?;
 
-    if let Some(err) = resp_json.get("error") {
+    if let Some(err) = resp_json.get("error").filter(|v| !v.is_null()) {
         anyhow::bail!("LEZ RPC execution error on finish_update: {}", err);
     }
 

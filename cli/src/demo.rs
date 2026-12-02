@@ -94,7 +94,7 @@ fn run_simulation_demo(chain_id: u64, amount: u64) -> anyhow::Result<()> {
     sleep_step();
     let min_req = 500u64;
     let mut min_bytes = [0u8; 32];
-    min_bytes[31] = min_req as u8;
+    min_bytes[24..32].copy_from_slice(&min_req.to_be_bytes());
     let pred = Predicate::AtLeast { min: min_bytes };
     println!(
         "  - Condition:           Deposit Balance >= {} tokens",

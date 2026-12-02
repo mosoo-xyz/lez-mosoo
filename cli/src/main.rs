@@ -114,7 +114,7 @@ enum Commands {
         #[arg(long, default_value = "http://127.0.0.1:8545")]
         lez_rpc: String,
         /// Signer private key for LEZ gas payments
-        #[arg(long)]
+        #[arg(long, env = "LEZ_PRIVATE_KEY")]
         private_key: Option<String>,
     },
     /// Display system configuration, fork schedules, contract addresses, and weak-subjectivity parameters (RFP-021)
