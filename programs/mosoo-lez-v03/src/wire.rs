@@ -389,9 +389,20 @@ pub enum WireProofTarget {
     },
 }
 
-impl From<&WireProofTarget> for ProofTarget {
-    fn from(t: &WireProofTarget) -> Self {
-        match t {
+pub const MAX_LOGS_PER_RECEIPT: u64 = 65_536;
+
+fn checked_log_index(log_index: u64) -> Result<usize, &'static str> {
+    if log_index > MAX_LOGS_PER_RECEIPT {
+        return Err("receipt log_index exceeds bounded maximum");
+    }
+    usize::try_from(log_index).map_err(|_| "receipt log_index exceeds usize bounds")
+}
+
+impl TryFrom<&WireProofTarget> for ProofTarget {
+    type Error = &'static str;
+
+    fn try_from(t: &WireProofTarget) -> Result<Self, Self::Error> {
+        Ok(match t {
             WireProofTarget::AccountBalance { address } => ProofTarget::AccountBalance {
                 address: Address::from(*address),
             },
@@ -406,7 +417,7 @@ impl From<&WireProofTarget> for ProofTarget {
                 topic0,
             } => ProofTarget::ReceiptLog {
                 tx_index: *tx_index,
-                log_index: *log_index as usize,
+                log_index: checked_log_index(*log_index)?,
                 emitter: Address::from(*emitter),
                 topic0: B256::from(*topic0),
             },
@@ -418,7 +429,7 @@ impl From<&WireProofTarget> for ProofTarget {
                 recipient,
             } => ProofTarget::Erc20Transfer {
                 tx_index: *tx_index,
-                log_index: *log_index as usize,
+                log_index: checked_log_index(*log_index)?,
                 token_contract: Address::from(*token_contract),
                 sender: Address::from(*sender),
                 recipient: *recipient,
@@ -431,7 +442,7 @@ impl From<&WireProofTarget> for ProofTarget {
                 recipient,
             } => ProofTarget::NativeEthDeposit {
                 tx_index: *tx_index,
-                log_index: *log_index as usize,
+                log_index: checked_log_index(*log_index)?,
                 deposit_contract: Address::from(*deposit_contract),
                 sender: Address::from(*sender),
                 recipient: *recipient,
@@ -445,7 +456,7 @@ impl From<&WireProofTarget> for ProofTarget {
                 recipient,
             } => ProofTarget::Erc20Deposit {
                 tx_index: *tx_index,
-                log_index: *log_index as usize,
+                log_index: checked_log_index(*log_index)?,
                 deposit_contract: Address::from(*deposit_contract),
                 token_contract: Address::from(*token_contract),
                 sender: Address::from(*sender),
@@ -459,12 +470,12 @@ impl From<&WireProofTarget> for ProofTarget {
                 commitment,
             } => ProofTarget::ShieldedCommitmentDeposit {
                 tx_index: *tx_index,
-                log_index: *log_index as usize,
+                log_index: checked_log_index(*log_index)?,
                 deposit_contract: Address::from(*deposit_contract),
                 token_contract: Address::from(*token_contract),
                 commitment: B256::from(*commitment),
             },
-        }
+        })
     }
 }
 
@@ -558,10 +569,12 @@ pub struct WireStateProof {
     pub receipt_value: Option<Vec<u8>>,
 }
 
-impl From<&WireStateProof> for StateProof {
-    fn from(p: &WireStateProof) -> Self {
-        Self {
-            target: (&p.target).into(),
+impl TryFrom<&WireStateProof> for StateProof {
+    type Error = &'static str;
+
+    fn try_from(p: &WireStateProof) -> Result<Self, Self::Error> {
+        Ok(Self {
+            target: (&p.target).try_into()?,
             account_proof: p
                 .account_proof
                 .iter()
@@ -578,7 +591,7 @@ impl From<&WireStateProof> for StateProof {
             account_value: p.account_value.clone(),
             storage_value: p.storage_value.clone(),
             receipt_value: p.receipt_value.clone(),
-        }
+        })
     }
 }
 

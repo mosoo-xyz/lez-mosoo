@@ -149,16 +149,19 @@ fn compute_next_instance(cur: &MosooInstance, update: &WireUpdate) -> Result<Mos
     let mut next_comm = cur.next_committee_root;
     let store_period = compute_sync_committee_period(cur.current_slot);
     let fin_period = compute_sync_committee_period(core_update.finalized_header.slot);
+    let att_period = compute_sync_committee_period(core_update.attested_header.slot);
     if fin_period > store_period {
         rotated_curr = next_comm
             .take()
             .ok_or_else(|| anyhow!("missing next_sync_committee for rotation"))?;
     }
     if let Some(ref nc) = core_update.next_sync_committee {
-        next_comm = Some(
-            crypto::hash_tree_root_sync_committee(nc)
-                .map_err(|e| anyhow!("next committee hash failed: {e}"))?,
-        );
+        if att_period == fin_period && next_comm.is_none() {
+            next_comm = Some(
+                crypto::hash_tree_root_sync_committee(nc)
+                    .map_err(|e| anyhow!("next committee hash failed: {e}"))?,
+            );
+        }
     }
     let fin_hash = crypto::hash_tree_root_beacon_header(&core_update.finalized_header);
     let exec_wire: WireExecutionPayloadHeader = payload.into();

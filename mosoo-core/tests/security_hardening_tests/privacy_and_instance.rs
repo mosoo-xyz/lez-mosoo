@@ -1482,3 +1482,58 @@ fn test_pda_derivation_invariants_across_all_networks() {
         derive_instance_pda(ETH_HOLESKY_CHAIN_ID, &CANONICAL_HOLESKY_INSTANCE_ID)
     );
 }
+
+#[test]
+fn test_privacy_shield_preserves_confidential_and_monotonic_instance_heads() {
+    use mosoo_core::types::{CANONICAL_SEPOLIA_MOSOO_LOCKER_V4, ETH_SEPOLIA_CHAIN_ID};
+
+    let raw_value = [0x5a; 32];
+    let stmt = VerifiedStatement {
+        verified_value: raw_value,
+        subject_key: [0x11; 32],
+        statement_id: [0x22; 32],
+        binding: StatementBinding::Account {
+            address: [0xaa; 20],
+        },
+        ..Default::default()
+    };
+
+    let salt = [0x77; 32];
+    let confidential = stmt.shield_confidential(&salt);
+    assert!(confidential.is_value_shielded());
+    assert!(confidential.is_shielded());
+
+    // Calling shield() again must preserve Confidential value commitment & Shielded binding
+    let reshielded = confidential.shield();
+    assert!(reshielded.is_value_shielded());
+    assert!(reshielded.is_shielded());
+    assert_eq!(reshielded.verified_value, confidential.verified_value);
+    assert_eq!(reshielded.binding, confidential.binding);
+
+    // Instance head registration must be monotonic & bounded below by chain head
+    let mut cfg = TrustedBridgeConfig::canonical();
+    let inst = CANONICAL_SEPOLIA_MOSOO_INSTANCE;
+    cfg.register_trusted_head(ETH_SEPOLIA_CHAIN_ID, 12_000_000);
+    cfg.register_trusted_head_for_instance(ETH_SEPOLIA_CHAIN_ID, inst, 12_050_000);
+    assert_eq!(
+        cfg.get_effective_instance_head(ETH_SEPOLIA_CHAIN_ID, &inst),
+        Some(12_050_000)
+    );
+    // Attempting regressing head is ignored cleanly
+    cfg.register_trusted_head_for_instance(ETH_SEPOLIA_CHAIN_ID, inst, 11_900_000);
+    assert_eq!(
+        cfg.get_effective_instance_head(ETH_SEPOLIA_CHAIN_ID, &inst),
+        Some(12_050_000)
+    );
+    // Raising chain head above stalled instance head advances effective floor
+    cfg.register_trusted_head(ETH_SEPOLIA_CHAIN_ID, 12_200_000);
+    assert_eq!(
+        cfg.get_effective_instance_head(ETH_SEPOLIA_CHAIN_ID, &inst),
+        Some(12_200_000)
+    );
+
+    // Sepolia canonical config trusts v4 shielded locker
+    assert!(
+        cfg.is_trusted_shielded_locker(ETH_SEPOLIA_CHAIN_ID, &CANONICAL_SEPOLIA_MOSOO_LOCKER_V4)
+    );
+}

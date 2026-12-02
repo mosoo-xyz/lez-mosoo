@@ -224,14 +224,19 @@ pub fn dispatch_guest_instruction(
             } else {
                 return Err(MosooError::UntrustedSourceInstance);
             }
-            args.instance.validate_authenticity().map_err(|msg| {
-                MosooError::Internal(format!("invalid instance authenticity: {msg}"))
-            })?;
             if let Some(expected_h_pda) = expected_header_pda {
                 if args.header.pda_address() != expected_h_pda {
                     return Err(MosooError::UnauthenticatedHeaderRecord);
                 }
             }
+            args.instance
+                .validate_authenticity_strict(&crate::types::TrustedBridgeConfig::canonical())
+                .map_err(|msg| {
+                    MosooError::Internal(format!("invalid instance authenticity: {msg}"))
+                })?;
+            #[cfg(not(any(test, feature = "test-harness")))]
+            return Err(MosooError::UnauthenticatedInstance);
+            #[cfg(any(test, feature = "test-harness"))]
             handle_attest_state(args)
         }
         GuestInstruction::FinishUpdateAuthenticated {
@@ -260,9 +265,11 @@ pub fn dispatch_guest_instruction(
             if args.job.instance_pda() != expected_instance_pda {
                 return Err(MosooError::DomainSeparationFailed);
             }
-            args.instance.validate_authenticity().map_err(|msg| {
-                MosooError::Internal(format!("invalid instance authenticity: {msg}"))
-            })?;
+            args.instance
+                .validate_authenticity_strict(&crate::types::TrustedBridgeConfig::canonical())
+                .map_err(|msg| {
+                    MosooError::Internal(format!("invalid instance authenticity: {msg}"))
+                })?;
             let computed_digest = crypto::compute_update_digest(&args.job.update);
             if computed_digest != args.job.update_digest {
                 return Err(MosooError::JobDigestMismatch {
@@ -273,6 +280,9 @@ pub fn dispatch_guest_instruction(
             if args.job.miller_output.is_none() {
                 return Err(MosooError::MissingMillerOutput);
             }
+            #[cfg(not(any(test, feature = "test-harness")))]
+            return Err(MosooError::UnauthenticatedInstance);
+            #[cfg(any(test, feature = "test-harness"))]
             handle_finish_update(args)
         }
         GuestInstruction::BeginUpdateAuthenticated {
@@ -294,9 +304,14 @@ pub fn dispatch_guest_instruction(
             } else {
                 return Err(MosooError::UntrustedSourceInstance);
             }
-            args.instance.validate_authenticity().map_err(|msg| {
-                MosooError::Internal(format!("invalid instance authenticity: {msg}"))
-            })?;
+            args.instance
+                .validate_authenticity_strict(&crate::types::TrustedBridgeConfig::canonical())
+                .map_err(|msg| {
+                    MosooError::Internal(format!("invalid instance authenticity: {msg}"))
+                })?;
+            #[cfg(not(any(test, feature = "test-harness")))]
+            return Err(MosooError::UnauthenticatedInstance);
+            #[cfg(any(test, feature = "test-harness"))]
             handle_begin_update(args)
         }
         GuestInstruction::MillerUpdateAuthenticated {
@@ -325,9 +340,11 @@ pub fn dispatch_guest_instruction(
             if args.job.instance_pda() != expected_instance_pda {
                 return Err(MosooError::DomainSeparationFailed);
             }
-            args.instance.validate_authenticity().map_err(|msg| {
-                MosooError::Internal(format!("invalid instance authenticity: {msg}"))
-            })?;
+            args.instance
+                .validate_authenticity_strict(&crate::types::TrustedBridgeConfig::canonical())
+                .map_err(|msg| {
+                    MosooError::Internal(format!("invalid instance authenticity: {msg}"))
+                })?;
             let computed_digest = crypto::compute_update_digest(&args.job.update);
             if computed_digest != args.job.update_digest {
                 return Err(MosooError::JobDigestMismatch {
@@ -335,6 +352,9 @@ pub fn dispatch_guest_instruction(
                     recorded: args.job.update_digest,
                 });
             }
+            #[cfg(not(any(test, feature = "test-harness")))]
+            return Err(MosooError::UnauthenticatedInstance);
+            #[cfg(any(test, feature = "test-harness"))]
             handle_miller_update(args)
         }
         #[cfg(any(test, feature = "test-harness"))]
@@ -467,7 +487,12 @@ pub fn validate_initialize_with_config(
                 args.trusted_head_slot, anchor_head
             )));
         }
-        if anchor_head > args.bootstrap_header.slot + CANONICAL_WEAK_SUBJECTIVITY_WINDOW_SLOTS {
+        if anchor_head
+            > args
+                .bootstrap_header
+                .slot
+                .saturating_add(CANONICAL_WEAK_SUBJECTIVITY_WINDOW_SLOTS)
+        {
             return Err(MosooError::WeakSubjectivityExpired {
                 update_slot: args.bootstrap_header.slot,
                 current_slot: anchor_head,
@@ -553,7 +578,10 @@ pub fn handle_initialize(args: InitializeArgs) -> Result<InstructionOutput, Moso
         )));
     }
     if args.trusted_head_slot
-        > args.bootstrap_header.slot + CANONICAL_WEAK_SUBJECTIVITY_WINDOW_SLOTS
+        > args
+            .bootstrap_header
+            .slot
+            .saturating_add(CANONICAL_WEAK_SUBJECTIVITY_WINDOW_SLOTS)
     {
         return Err(MosooError::WeakSubjectivityExpired {
             update_slot: args.bootstrap_header.slot,
@@ -907,8 +935,11 @@ pub fn handle_finish_update(args: FinishUpdateArgs) -> Result<InstructionOutput,
         instance.current_sync_committee = next;
     }
 
-    // If this update provides the next sync committee, verify its branch and cache it for the next handoff.
+    // If this update provides the next sync committee, verify its branch and record it only when
+    // `attested_header` is in the finalized period (preventing P+1 attested updates with fin_period == P
+    // from overwriting committee P+1 with P+2).
     if let Some(ref next_committee) = update.next_sync_committee {
+        let att_period = crate::types::compute_sync_committee_period(update.attested_header.slot);
         let branch = update
             .next_sync_committee_branch
             .as_ref()
@@ -919,7 +950,9 @@ pub fn handle_finish_update(args: FinishUpdateArgs) -> Result<InstructionOutput,
             &update.attested_header,
             branch,
         )?;
-        instance.next_sync_committee = Some(next_committee.clone());
+        if att_period == fin_period && instance.next_sync_committee.is_none() {
+            instance.next_sync_committee = Some(next_committee.clone());
+        }
     }
 
     // Verify execution payload branch.
@@ -1170,8 +1203,10 @@ fn handle_attest_state_inner(
 
     // 4-6. Verify MPT proof, predicate, locker/token policy, and privacy shielding against authenticated header.
     let gvr = match args.instance.network_config.as_ref() {
-        Some(config) => config.genesis_validators_root,
-        None => crate::crypto::genesis_validators_root(args.instance.chain_id),
+        Some(config) if config.genesis_validators_root != [0u8; 32] => {
+            config.genesis_validators_root
+        }
+        _ => crate::crypto::genesis_validators_root(args.instance.chain_id),
     };
     let statement = verify_statement_against_authenticated_header(
         args.instance.chain_id,
@@ -1462,6 +1497,7 @@ pub fn verify_statement_against_authenticated_header(
     }
 
     let canonical_storage;
+    let has_explicit_config = config_override.is_some();
     let effective_config = match config_override {
         Some(cfg) => cfg,
         None => {
@@ -1473,9 +1509,18 @@ pub fn verify_statement_against_authenticated_header(
         inclusion::ProofTarget::NativeEthDeposit {
             deposit_contract, ..
         } => {
-            if let Some(canonical_locker) = effective_config.get_trusted_locker(instance_chain_id) {
-                let mut dc = [0u8; 20];
-                dc.copy_from_slice(deposit_contract.as_slice());
+            let mut dc = [0u8; 20];
+            dc.copy_from_slice(deposit_contract.as_slice());
+            if has_explicit_config {
+                if !effective_config.is_trusted_locker(instance_chain_id, &dc) {
+                    return Err(MosooError::UntrustedDepositContract {
+                        chain_id: instance_chain_id,
+                        contract: dc,
+                    });
+                }
+            } else if let Some(canonical_locker) =
+                effective_config.get_trusted_locker(instance_chain_id)
+            {
                 if dc != canonical_locker {
                     return Err(MosooError::UntrustedDepositContract {
                         chain_id: instance_chain_id,
@@ -1489,9 +1534,18 @@ pub fn verify_statement_against_authenticated_header(
             token_contract,
             ..
         } => {
-            if let Some(canonical_locker) = effective_config.get_trusted_locker(instance_chain_id) {
-                let mut dc = [0u8; 20];
-                dc.copy_from_slice(deposit_contract.as_slice());
+            let mut dc = [0u8; 20];
+            dc.copy_from_slice(deposit_contract.as_slice());
+            if has_explicit_config {
+                if !effective_config.is_trusted_locker(instance_chain_id, &dc) {
+                    return Err(MosooError::UntrustedDepositContract {
+                        chain_id: instance_chain_id,
+                        contract: dc,
+                    });
+                }
+            } else if let Some(canonical_locker) =
+                effective_config.get_trusted_locker(instance_chain_id)
+            {
                 if dc != canonical_locker {
                     return Err(MosooError::UntrustedDepositContract {
                         chain_id: instance_chain_id,
@@ -1501,9 +1555,10 @@ pub fn verify_statement_against_authenticated_header(
             }
             let mut tc = [0u8; 20];
             tc.copy_from_slice(token_contract.as_slice());
-            if effective_config
-                .allowed_tokens
-                .contains_key(&instance_chain_id)
+            if (has_explicit_config
+                || effective_config
+                    .allowed_tokens
+                    .contains_key(&instance_chain_id))
                 && !effective_config.is_token_allowed(instance_chain_id, &tc)
             {
                 return Err(MosooError::UntrustedTokenContract {
@@ -1519,9 +1574,10 @@ pub fn verify_statement_against_authenticated_header(
         } => {
             let mut dc = [0u8; 20];
             dc.copy_from_slice(deposit_contract.as_slice());
-            if effective_config
-                .get_trusted_locker(instance_chain_id)
-                .is_some()
+            if (has_explicit_config
+                || effective_config
+                    .get_trusted_locker(instance_chain_id)
+                    .is_some())
                 && !effective_config.is_trusted_shielded_locker(instance_chain_id, &dc)
             {
                 return Err(MosooError::UntrustedDepositContract {
@@ -1532,9 +1588,10 @@ pub fn verify_statement_against_authenticated_header(
             if *token_contract != alloy_primitives::Address::ZERO {
                 let mut tc = [0u8; 20];
                 tc.copy_from_slice(token_contract.as_slice());
-                if effective_config
-                    .allowed_tokens
-                    .contains_key(&instance_chain_id)
+                if (has_explicit_config
+                    || effective_config
+                        .allowed_tokens
+                        .contains_key(&instance_chain_id))
                     && !effective_config.is_token_allowed(instance_chain_id, &tc)
                 {
                     return Err(MosooError::UntrustedTokenContract {
@@ -1731,7 +1788,12 @@ pub fn handle_begin_update_authenticated<S: AccountStore>(
     let out = handle_begin_update(args)?;
     if let InstructionOutput::JobCreated(ref job) = out {
         let job_pda = job.pda_address();
-        // Reject overwriting an existing job under the same instance and nonce.
+        // Reject overwriting an existing or foreign-owned account at job_pda.
+        if let Some(existing_owner) = store.get_account_owner(&job_pda) {
+            if existing_owner != MOSOO_PROGRAM_ID {
+                return Err(MosooError::DomainSeparationFailed);
+            }
+        }
         if let Some(existing_bytes) = store.get_account(&job_pda) {
             if let Ok(existing_job) = serde_json::from_slice::<JobAccount>(&existing_bytes) {
                 if existing_job.update_digest == job.update_digest {
@@ -1742,6 +1804,7 @@ pub fn handle_begin_update_authenticated<S: AccountStore>(
                     return Err(MosooError::JobAccountCollision);
                 }
             }
+            return Err(MosooError::JobAccountCollision);
         }
         let job_bytes = serde_json::to_vec(job)
             .map_err(|e| MosooError::Internal(format!("Failed to serialize JobAccount: {e}")))?;
@@ -1964,7 +2027,7 @@ pub fn handle_attest_state_authenticated<S: AccountStore>(
         } => {
             let mut dc = [0u8; 20];
             dc.copy_from_slice(deposit_contract.as_slice());
-            if !config.is_trusted_locker(args.instance.chain_id, &dc) {
+            if !config.is_trusted_shielded_locker(args.instance.chain_id, &dc) {
                 return Err(MosooError::UntrustedDepositContract {
                     chain_id: args.instance.chain_id,
                     contract: dc,
@@ -1978,7 +2041,7 @@ pub fn handle_attest_state_authenticated<S: AccountStore>(
         } => {
             let mut dc = [0u8; 20];
             dc.copy_from_slice(deposit_contract.as_slice());
-            if !config.is_trusted_locker(args.instance.chain_id, &dc) {
+            if !config.is_trusted_shielded_locker(args.instance.chain_id, &dc) {
                 return Err(MosooError::UntrustedDepositContract {
                     chain_id: args.instance.chain_id,
                     contract: dc,
@@ -2000,7 +2063,7 @@ pub fn handle_attest_state_authenticated<S: AccountStore>(
         } => {
             let mut dc = [0u8; 20];
             dc.copy_from_slice(deposit_contract.as_slice());
-            if !config.is_trusted_locker(args.instance.chain_id, &dc) {
+            if !config.is_trusted_shielded_locker(args.instance.chain_id, &dc) {
                 return Err(MosooError::UntrustedDepositContract {
                     chain_id: args.instance.chain_id,
                     contract: dc,
@@ -2489,10 +2552,13 @@ pub fn verify_execution_roots_binding(
     let gindex = crypto::execution_proof_gindex(chain_id, slot);
     if gindex == crypto::EXECUTION_BLOCK_HASH_GINDEX_GLOAS {
         let rlp = execution_rlp.ok_or(MosooError::GloasExecutionRlpMismatch)?;
-        let (derived_state_root, derived_receipts_root, _block_num) =
+        let (derived_state_root, derived_receipts_root, derived_block_num) =
             crate::inclusion::execution_header_roots(&payload_header.block_hash, rlp)?;
 
-        // Fail-closed invariant: if caller-supplied payload_header contains conflicting roots, reject.
+        // Fail-closed invariant: if caller-supplied payload_header contains conflicting roots or block_number, reject.
+        if payload_header.block_number != 0 && payload_header.block_number != derived_block_num {
+            return Err(MosooError::ExecutionPayloadBranchInvalid);
+        }
         if payload_header.state_root != [0u8; 32] && payload_header.state_root != derived_state_root
         {
             return Err(MosooError::ExecutionPayloadBranchInvalid);

@@ -394,6 +394,20 @@ impl TrustedBridgeConfig {
         }
     }
 
+    /// Compares immutable bridge policy configuration fields (`admin_authority`,
+    /// `trusted_lockers`, `allowed_tokens`, `trusted_instances`, `trusted_checkpoints`,
+    /// and registries), ignoring dynamic `trusted_heads` / `instance_trusted_heads`
+    /// that advance alongside verified consensus headers.
+    pub fn policy_matches(&self, other: &Self) -> bool {
+        self.admin_authority == other.admin_authority
+            && self.trusted_lockers == other.trusted_lockers
+            && self.allowed_tokens == other.allowed_tokens
+            && self.trusted_instances == other.trusted_instances
+            && self.trusted_checkpoints == other.trusted_checkpoints
+            && self.trusted_instances_registry == other.trusted_instances_registry
+            && self.trusted_checkpoints_registry == other.trusted_checkpoints_registry
+    }
+
     /// Whitelists an ERC-20 token contract for a given chain ID.
     pub fn allow_token(&mut self, chain_id: u64, token: [u8; 20]) -> bool {
         if token == [0u8; 20] {
@@ -670,7 +684,7 @@ impl TrustedBridgeConfig {
         }
     }
 
-    /// Registers or updates the trusted head slot for a specific instance PDA.
+    /// Registers or updates the trusted head slot for a specific instance PDA monotonically.
     /// Does NOT mutate the chain-wide trusted_heads map, ensuring complete cross-instance
     /// isolation and preventing an advance in instance A from altering the freshness baseline for instance B.
     pub fn register_trusted_head_for_instance(
@@ -683,7 +697,9 @@ impl TrustedBridgeConfig {
             return false;
         }
         self.instance_trusted_heads
-            .insert(hex::encode(instance_pda), head_slot);
+            .entry(hex::encode(instance_pda))
+            .and_modify(|existing| *existing = (*existing).max(head_slot))
+            .or_insert(head_slot);
         true
     }
 
@@ -695,14 +711,22 @@ impl TrustedBridgeConfig {
     }
 
     /// Returns the effective trusted head slot for an instance PDA:
-    /// returns the instance-specific head if registered, falling back to the chain-wide anchor head.
+    /// uses the higher of the instance-specific head and the chain-wide anchor head
+    /// so chain-wide anchor advances expire dormant per-instance stalls.
     pub fn get_effective_instance_head(
         &self,
         chain_id: u64,
         instance_pda: &[u8; 32],
     ) -> Option<u64> {
-        self.get_instance_trusted_head(instance_pda)
-            .or_else(|| self.get_trusted_head(chain_id))
+        match (
+            self.get_instance_trusted_head(instance_pda),
+            self.get_trusted_head(chain_id),
+        ) {
+            (Some(inst_head), Some(chain_head)) => Some(inst_head.max(chain_head)),
+            (Some(inst_head), None) => Some(inst_head),
+            (None, Some(chain_head)) => Some(chain_head),
+            (None, None) => None,
+        }
     }
 }
 
@@ -1944,7 +1968,7 @@ impl VerifiedStatement {
     /// replacing the verbose provenance binding with its cryptographic commitment,
     /// and blinding the subject key and nullifier against public Ethereum event correlation.
     pub fn shield(&self) -> Self {
-        if matches!(self.binding, StatementBinding::Shielded { .. }) {
+        if self.is_shielded() {
             return self.clone();
         }
         let mut shielded = self.clone();
@@ -1971,11 +1995,13 @@ impl VerifiedStatement {
         shielded
     }
 
-    /// Returns true if this statement has been shielded (binding is StatementBinding::Shielded or Confidential).
+    /// Returns true if this statement has already been shielded (`Shielded`, `Confidential`, or `ShieldedCommitment`).
     pub fn is_shielded(&self) -> bool {
         matches!(
             self.binding,
-            StatementBinding::Shielded { .. } | StatementBinding::Confidential { .. }
+            StatementBinding::Shielded { .. }
+                | StatementBinding::Confidential { .. }
+                | StatementBinding::ShieldedCommitment { .. }
         )
     }
 

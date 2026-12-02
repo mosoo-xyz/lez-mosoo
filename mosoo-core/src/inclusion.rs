@@ -1129,12 +1129,28 @@ fn verify_storage_slot(
 
 fn decode_account_balance(rlp: &[u8]) -> Result<U256, MosooError> {
     let fields = rlp_decode_account_fields(rlp)?;
+    if fields[1].first().is_some_and(|&b| b >= 0xc0) {
+        return Err(MosooError::RlpDecodeFailed(
+            "account balance RLP field must be scalar string, not list".into(),
+        ));
+    }
     let balance_bytes = rlp_strip_prefix(fields[1]);
+    if balance_bytes.len() > 32 {
+        return Err(MosooError::RlpDecodeFailed(format!(
+            "account balance is {} bytes, exceeds 32",
+            balance_bytes.len()
+        )));
+    }
     Ok(U256::from_be_slice(balance_bytes))
 }
 
 fn decode_account_storage_root(rlp: &[u8]) -> Result<B256, MosooError> {
     let fields = rlp_decode_account_fields(rlp)?;
+    if fields[2].first().is_some_and(|&b| b >= 0xc0) {
+        return Err(MosooError::RlpDecodeFailed(
+            "storage_root RLP field must be scalar string, not list".into(),
+        ));
+    }
     let root_bytes = rlp_strip_prefix(fields[2]);
     if root_bytes.len() != 32 {
         return Err(MosooError::RlpDecodeFailed(format!(
@@ -1167,9 +1183,9 @@ fn rlp_decode_account_fields(rlp: &[u8]) -> Result<[&[u8]; 4], MosooError> {
             .ok_or_else(|| {
                 MosooError::RlpDecodeFailed("account RLP list length overflow".into())
             })?;
-        if buf.len() < total {
+        if buf.len() != total {
             return Err(MosooError::RlpDecodeFailed(
-                "truncated account RLP payload".into(),
+                "account RLP payload length mismatch".into(),
             ));
         }
         buf = &buf[1 + ll..total];
@@ -1178,9 +1194,9 @@ fn rlp_decode_account_fields(rlp: &[u8]) -> Result<[&[u8]; 4], MosooError> {
         let total = 1usize.checked_add(list_len).ok_or_else(|| {
             MosooError::RlpDecodeFailed("account RLP list length overflow".into())
         })?;
-        if buf.len() < total {
+        if buf.len() != total {
             return Err(MosooError::RlpDecodeFailed(
-                "truncated account RLP payload".into(),
+                "account RLP payload length mismatch".into(),
             ));
         }
         buf = &buf[1..total];
@@ -1195,6 +1211,11 @@ fn rlp_decode_account_fields(rlp: &[u8]) -> Result<[&[u8]; 4], MosooError> {
         let (item, rest) = rlp_next_item(buf)?;
         *field = item;
         buf = rest;
+    }
+    if !buf.is_empty() {
+        return Err(MosooError::RlpDecodeFailed(
+            "unexpected trailing RLP data in account payload".into(),
+        ));
     }
     Ok(fields)
 }
@@ -2879,6 +2900,76 @@ mod tests {
         };
         assert!(matches!(
             verify_receipt_log_proof(&oversized, &dummy_header),
+            Err(MosooError::RlpDecodeFailed(_))
+        ));
+    }
+
+    #[test]
+    fn test_account_rlp_decoder_rejects_oversized_balance_list_scalar_and_trailing_items() {
+        // Helper to wrap raw encoded fields inside an RLP list
+        let wrap_list = |items: &[Vec<u8>]| -> Vec<u8> {
+            let mut inner = Vec::new();
+            for item in items {
+                inner.extend_from_slice(item);
+            }
+            let mut out = Vec::new();
+            alloy_rlp::Header {
+                list: true,
+                payload_length: inner.len(),
+            }
+            .encode(&mut out);
+            out.extend_from_slice(&inner);
+            out
+        };
+
+        // 1. Balance > 32 bytes -> rejected (would fail U256::try_from_be_slice cleanly without panic)
+        let bad_bal = alloy_rlp::encode(&[1u8; 33][..]);
+        let rlp_over = wrap_list(&[
+            alloy_rlp::encode(0u64),
+            bad_bal,
+            alloy_rlp::encode(&[0u8; 32][..]),
+            alloy_rlp::encode(&[0u8; 32][..]),
+        ]);
+        assert!(matches!(
+            decode_account_balance(&rlp_over),
+            Err(MosooError::RlpDecodeFailed(_))
+        ));
+
+        // 2. Balance encoded as an RLP list instead of scalar byte string -> rejected
+        let rlp_list_bal = wrap_list(&[
+            alloy_rlp::encode(0u64),
+            vec![0xc1, 0x01],
+            alloy_rlp::encode(&[0u8; 32][..]),
+            alloy_rlp::encode(&[0u8; 32][..]),
+        ]);
+        assert!(matches!(
+            decode_account_balance(&rlp_list_bal),
+            Err(MosooError::RlpDecodeFailed(_))
+        ));
+
+        // 3. Account with 5 RLP items (trailing item) -> rejected
+        let rlp_5 = wrap_list(&[
+            alloy_rlp::encode(0u64),
+            alloy_rlp::encode(1u64),
+            alloy_rlp::encode(&[0u8; 32][..]),
+            alloy_rlp::encode(&[0u8; 32][..]),
+            alloy_rlp::encode(99u64),
+        ]);
+        assert!(matches!(
+            rlp_decode_account_fields(&rlp_5),
+            Err(MosooError::RlpDecodeFailed(_))
+        ));
+
+        // 4. Outer trailing bytes after account list -> rejected
+        let mut rlp_trailing = wrap_list(&[
+            alloy_rlp::encode(0u64),
+            alloy_rlp::encode(42u64),
+            alloy_rlp::encode(&[0xaa; 32][..]),
+            alloy_rlp::encode(&[0xbb; 32][..]),
+        ]);
+        rlp_trailing.extend_from_slice(&[0x00]);
+        assert!(matches!(
+            rlp_decode_account_fields(&rlp_trailing),
             Err(MosooError::RlpDecodeFailed(_))
         ));
     }

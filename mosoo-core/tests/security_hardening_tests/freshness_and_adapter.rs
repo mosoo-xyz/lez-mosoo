@@ -1403,3 +1403,219 @@ fn test_mainnet_and_holesky_bootstrap_and_admin_registration() {
         Some(CANONICAL_HOLESKY_CHECKPOINT_SLOT)
     );
 }
+
+#[test]
+fn test_finish_update_period_boundary_preserves_next_committee_and_rejects_gap() {
+    use mosoo_core::types::{
+        BeaconBlockHeader, ExecutionPayloadHeader, JobAccount, JobStage, LightClientUpdate,
+        MillerOutput, SyncAggregate,
+    };
+    use mosoo_core::verifier::{handle_finish_update, FinishUpdateArgs};
+
+    let chain_id = 888_888u64;
+    let mut comm_p1 = make_valid_committee();
+    comm_p1.aggregate_pubkey[1] ^= 0x01;
+    let mut comm_p2 = make_valid_committee();
+    comm_p2.aggregate_pubkey[1] ^= 0x02;
+    let mut comm_p3 = make_valid_committee();
+    comm_p3.aggregate_pubkey[1] ^= 0x03;
+
+    let mut instance = make_test_instance(chain_id, [0x44; 32]);
+    instance.bootstrap_slot = 8_192;
+    instance.current_slot = 8_192; // period 1
+    instance.current_sync_committee = comm_p1;
+    instance.next_sync_committee = Some(comm_p2.clone());
+
+    let finalized_slot = 8_256; // still period 1
+    let attested_slot = 16_384; // period 2!
+
+    let exec_header = ExecutionPayloadHeader {
+        parent_hash: [0; 32],
+        fee_recipient: [0; 20],
+        state_root: [0x33; 32],
+        receipts_root: [0x44; 32],
+        logs_bloom: vec![0u8; 256],
+        prev_randao: [0; 32],
+        block_number: 1000,
+        gas_limit: 30_000_000,
+        gas_used: 10_000,
+        timestamp: 1_700_000_000,
+        extra_data: vec![],
+        base_fee_per_gas: [0; 32],
+        block_hash: [0x55; 32],
+        transactions_root: [0; 32],
+        withdrawals_root: None,
+        blob_gas_used: None,
+        excess_blob_gas: None,
+    };
+    let exec_branch = vec![[0x22; 32]; 4];
+    let exec_leaf =
+        mosoo_core::crypto::hash_tree_root_execution_payload_header(&exec_header).unwrap();
+    let exec_gindex = mosoo_core::crypto::execution_proof_gindex(chain_id, finalized_slot);
+    let body_root = mosoo_core::crypto::compute_branch_root(exec_leaf, &exec_branch, exec_gindex);
+
+    let finalized_header = BeaconBlockHeader {
+        slot: finalized_slot,
+        proposer_index: 1,
+        parent_root: [0x11; 32],
+        state_root: [0x22; 32],
+        body_root,
+    };
+    let finalized_leaf = mosoo_core::crypto::hash_tree_root_beacon_header(&finalized_header);
+    let next_comm_leaf = mosoo_core::crypto::hash_tree_root_sync_committee(&comm_p3).unwrap();
+
+    // Build shared BeaconState Merkle tree committing to both gindex 105 (finalized_root) and 55 (next_sync_committee)
+    let sha2 = |a: [u8; 32], b: [u8; 32]| -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(a);
+        h.update(b);
+        h.finalize().into()
+    };
+    let (s104, s53, s54, s12, s7, s2) = (
+        [0x10; 32], [0x11; 32], [0x12; 32], [0x13; 32], [0x14; 32], [0x15; 32],
+    );
+    let node26 = sha2(sha2(s104, finalized_leaf), s53);
+    let node27 = sha2(s54, next_comm_leaf);
+    let branch = vec![s104, s53, node27, s12, s7, s2];
+    let next_comm_branch = vec![s54, node26, s12, s7, s2];
+
+    let gindex = mosoo_core::crypto::finalized_root_gindex(chain_id, attested_slot);
+    let attested_state_root =
+        mosoo_core::crypto::compute_branch_root(finalized_leaf, &branch, gindex);
+    let comm_gindex = mosoo_core::crypto::next_sync_committee_gindex(chain_id, attested_slot);
+    assert_eq!(
+        attested_state_root,
+        mosoo_core::crypto::compute_branch_root(next_comm_leaf, &next_comm_branch, comm_gindex)
+    );
+
+    let attested_header = BeaconBlockHeader {
+        slot: attested_slot,
+        proposer_index: 2,
+        parent_root: [0x44; 32],
+        state_root: attested_state_root,
+        body_root: [0x55; 32],
+    };
+
+    let update = LightClientUpdate {
+        attested_header,
+        next_sync_committee: Some(comm_p3),
+        next_sync_committee_branch: Some(next_comm_branch),
+        finalized_header,
+        finality_branch: branch,
+        execution_payload_header: Some(exec_header.clone()),
+        execution_branch: Some(exec_branch.clone()),
+        execution_rlp: None,
+        sync_aggregate: SyncAggregate {
+            sync_committee_bits: vec![0xff; 64],
+            sync_committee_signature: vec![0x11; 96],
+        },
+        signature_slot: attested_slot + 1,
+    };
+
+    let mut ml = blst::blst_fp12::default();
+    unsafe {
+        let g1 = blst::blst_p1_affine_generator();
+        let g2 = blst::blst_p2_affine_generator();
+        blst::blst_miller_loop(&mut ml, g2, g1);
+    }
+    let mut miller_result = vec![0u8; 1152];
+    unsafe {
+        let p = &ml as *const _ as *const u8;
+        core::ptr::copy_nonoverlapping(p, miller_result.as_mut_ptr(), 576);
+        core::ptr::copy_nonoverlapping(p, miller_result.as_mut_ptr().add(576), 576);
+    }
+
+    let job = JobAccount {
+        instance_id: instance.instance_id,
+        instance_chain_id: chain_id,
+        instance_slot: instance.current_slot,
+        stage: JobStage::Finish,
+        update_digest: mosoo_core::crypto::compute_update_digest(&update),
+        update,
+        miller_input: None,
+        miller_output: Some(MillerOutput {
+            miller_result: miller_result.clone(),
+        }),
+        nonce: 202,
+    };
+
+    // Case A: finalized in period 1, attested in period 2, update provides committee P+2 (comm_p3).
+    // Must advance finalized slot AND preserve instance.next_sync_committee (comm_p2)!
+    let out = handle_finish_update(FinishUpdateArgs {
+        instance: instance.clone(),
+        job,
+    })
+    .expect("period-boundary update must preserve cached next committee");
+
+    let updated_instance = match out {
+        mosoo_core::verifier::InstructionOutput::UpdateFinished {
+            updated_instance, ..
+        } => updated_instance,
+        _ => panic!("expected UpdateFinished"),
+    };
+    assert_eq!(updated_instance.current_slot, finalized_slot);
+    assert_eq!(updated_instance.next_sync_committee, Some(comm_p2));
+
+    // Case B: advancing into period 2 when instance.next_sync_committee is None MUST fail
+    instance.next_sync_committee = None;
+    let jump_exec_leaf =
+        mosoo_core::crypto::hash_tree_root_execution_payload_header(&exec_header).unwrap();
+    let jump_body_root = mosoo_core::crypto::compute_branch_root(
+        jump_exec_leaf,
+        &exec_branch,
+        mosoo_core::crypto::execution_proof_gindex(chain_id, 16_384),
+    );
+    let jump_fin = BeaconBlockHeader {
+        slot: 16_384, // period 2
+        proposer_index: 3,
+        parent_root: [0x11; 32],
+        state_root: [0x22; 32],
+        body_root: jump_body_root,
+    };
+    let jump_branch = vec![[0x12; 32]; 6];
+    let jump_gindex = mosoo_core::crypto::finalized_root_gindex(chain_id, 16_385);
+    let jump_state = mosoo_core::crypto::compute_branch_root(
+        mosoo_core::crypto::hash_tree_root_beacon_header(&jump_fin),
+        &jump_branch,
+        jump_gindex,
+    );
+    let jump_update = LightClientUpdate {
+        attested_header: BeaconBlockHeader {
+            slot: 16_385,
+            proposer_index: 4,
+            parent_root: [0x44; 32],
+            state_root: jump_state,
+            body_root: [0x55; 32],
+        },
+        next_sync_committee: None,
+        next_sync_committee_branch: None,
+        finalized_header: jump_fin,
+        finality_branch: jump_branch,
+        execution_payload_header: Some(exec_header),
+        execution_branch: Some(exec_branch),
+        execution_rlp: None,
+        sync_aggregate: SyncAggregate {
+            sync_committee_bits: vec![0xff; 64],
+            sync_committee_signature: vec![0x11; 96],
+        },
+        signature_slot: 16_386,
+    };
+    let jump_job = JobAccount {
+        instance_id: instance.instance_id,
+        instance_chain_id: chain_id,
+        instance_slot: instance.current_slot,
+        stage: JobStage::Finish,
+        update_digest: mosoo_core::crypto::compute_update_digest(&jump_update),
+        update: jump_update,
+        miller_input: None,
+        miller_output: Some(MillerOutput { miller_result }),
+        nonce: 203,
+    };
+    let err = handle_finish_update(FinishUpdateArgs {
+        instance,
+        job: jump_job,
+    })
+    .unwrap_err();
+    assert!(matches!(err, MosooError::MissingCommitteeBranch));
+}

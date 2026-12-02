@@ -694,6 +694,7 @@ pub fn plan(input: &PlanInput, ix: Instruction) -> Plan {
                     .unwrap_or_else(|| refuse_core(MosooError::MissingCommitteeBranch));
             }
             if let Some(ref nc) = core_update.next_sync_committee {
+                let att_period = compute_sync_committee_period(core_update.attested_header.slot);
                 let nb = core_update
                     .next_sync_committee_branch
                     .as_ref()
@@ -705,9 +706,11 @@ pub fn plan(input: &PlanInput, ix: Instruction) -> Plan {
                     nb,
                 )
                 .unwrap_or_else(|e| refuse_core(e));
-                next_comm_root = Some(
-                    crypto::hash_tree_root_sync_committee(nc).unwrap_or_else(|e| refuse_core(e)),
-                );
+                if att_period == fin_period && next_comm_root.is_none() {
+                    next_comm_root = Some(
+                        crypto::hash_tree_root_sync_committee(nc).unwrap_or_else(|e| refuse_core(e)),
+                    );
+                }
             }
 
             let fin_hash = crypto::hash_tree_root_beacon_header(&core_update.finalized_header);
@@ -926,7 +929,8 @@ pub fn apply(effect: Effect, pre: &[u8]) -> Option<Vec<u8>> {
         }
         Effect::Miller => {
             refuse_unless(!pre.is_empty(), E_NO_JOB, "no such job: run Begin first");
-            let mut j: MosooJob = borsh::from_slice(pre).expect("valid MosooJob");
+            let mut j: MosooJob =
+                borsh::from_slice(pre).unwrap_or_else(|_| refuse(E_ACCOUNTS, "invalid MosooJob"));
             refuse_unless(
                 j.miller_result.is_none(),
                 E_JOB_STEP,
@@ -939,7 +943,8 @@ pub fn apply(effect: Effect, pre: &[u8]) -> Option<Vec<u8>> {
         }
         Effect::Close { prev, next } => {
             refuse_unless(!pre.is_empty(), E_NO_JOB, "no such job: run Begin first");
-            let j: MosooJob = borsh::from_slice(pre).expect("valid MosooJob");
+            let j: MosooJob =
+                borsh::from_slice(pre).unwrap_or_else(|_| refuse(E_ACCOUNTS, "invalid MosooJob"));
             let ml = j
                 .miller_result
                 .as_ref()
@@ -966,8 +971,8 @@ pub fn apply(effect: Effect, pre: &[u8]) -> Option<Vec<u8>> {
         }
         Effect::Check(q) => {
             refuse_unless(!pre.is_empty(), E_NO_INSTANCE, "no header recorded at this slot");
-            let r: MosooHeaderRecord =
-                borsh::from_slice(pre).expect("valid MosooHeaderRecord");
+            let r: MosooHeaderRecord = borsh::from_slice(pre)
+                .unwrap_or_else(|_| refuse(E_ACCOUNTS, "invalid MosooHeaderRecord"));
             refuse_unless(
                 r.chain_id == q.chain_id,
                 E_BASE + 13,
@@ -986,7 +991,9 @@ pub fn apply(effect: Effect, pre: &[u8]) -> Option<Vec<u8>> {
                 execution_state_root: r.execution_state_root,
                 receipts_root: r.receipts_root,
             };
-            let core_proof: StateProof = (&q.proof).into();
+            let core_proof: StateProof = (&q.proof)
+                .try_into()
+                .unwrap_or_else(|e| refuse(E_ACCOUNTS, e));
             let core_pred: Predicate = (&q.predicate).into();
             let core_mode: Option<PrivacyMode> = q.privacy_mode.as_ref().map(Into::into);
             let _stmt = verifier::verify_statement_against_authenticated_header(
