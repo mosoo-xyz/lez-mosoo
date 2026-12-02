@@ -638,7 +638,13 @@ contract MosooLocker {
         bytes32[20] calldata siblings,
         bytes32 root
     ) external view returns (bool) {
-        if (commitment == bytes32(0) || !knownDepositRoots[root]) {
+        if (
+            commitment == bytes32(0)
+                || commitment == EMPTY_LEAF_HASH
+                || !commitments[commitment]
+                || leafIndex >= (uint32(1) << MERKLE_TREE_DEPTH)
+                || !knownDepositRoots[root]
+        ) {
             return false;
         }
         uint32 currentIndex = leafIndex;
@@ -1191,13 +1197,13 @@ contract MosooLocker {
         bytes32 sourceInstance,
         uint256 threshold
     ) internal returns (bool queued) {
-        if (threshold == 0 || amount < threshold) {
+        uint256 unlockTime = queuedWithdrawalUnlockTime[burnId];
+        if (unlockTime == 0 && (threshold == 0 || amount < threshold)) {
             return false;
         }
         bytes32 payloadHash = keccak256(
             abi.encode(block.chainid, address(this), asset, recipient, amount, sourceInstance)
         );
-        uint256 unlockTime = queuedWithdrawalUnlockTime[burnId];
         if (unlockTime == 0) {
             unlockTime = block.timestamp + LARGE_WITHDRAWAL_DELAY;
             queuedWithdrawalUnlockTime[burnId] = unlockTime;
@@ -1261,12 +1267,12 @@ contract MosooLocker {
         uint256 cutoff = block.timestamp > ROLLING_WINDOW ? block.timestamp - ROLLING_WINDOW : 0;
         (, uint256 rolling) = _pruneHistoryBatch(asset, MAX_CLEANUP_BATCH, cutoff);
 
-        if (rolling + amount > limit) {
+        if (amount > limit || rolling > limit - amount) {
             (, rolling) = _pruneHistoryBatch(asset, MAX_PASS2_CLEANUP_BATCH, cutoff);
         }
 
-        if (rolling + amount > limit) {
-            revert DailyLimitExceeded(amount, limit - rolling);
+        if (amount > limit || rolling > limit - amount) {
+            revert DailyLimitExceeded(amount, limit > rolling ? limit - rolling : 0);
         }
 
         if (amount > type(uint192).max) revert AmountExceedsUint192();
@@ -1620,6 +1626,7 @@ contract MosooLocker {
     /// @notice Permanently binds the RISC Zero outbound burn verifier contract (RFP-022 Security Rule #8).
     /// @dev One-time initialization: once set to a verified contract address, it can NEVER be overwritten or replaced.
     function setZkBurnVerifier(address _verifier) external onlyOwner {
+        _requirePreCommissioned();
         if (zkBurnVerifier != address(0)) revert VerifierAlreadyConfigured();
         if (_verifier == address(0) || _verifier.code.length == 0) revert ZeroAddress();
         zkBurnVerifier = _verifier;

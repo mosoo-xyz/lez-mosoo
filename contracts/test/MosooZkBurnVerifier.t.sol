@@ -512,5 +512,78 @@ contract MosooZkBurnVerifierTest is Test {
         try directLocker.setZkBurnVerifier(address(zkVerifier)) {
             revert("cannot overwrite constructor-bound verifier");
         } catch {}
+
+        // Post-commissioning direct setZkBurnVerifier MUST revert even when initially unset
+        MosooLocker lateLocker = new MosooLocker(attester1, guardian, address(0));
+        address[] memory add = new address[](1);
+        add[0] = attester2;
+        lateLocker.commissionLocker(add, 2);
+        try lateLocker.setZkBurnVerifier(address(zkVerifier)) {
+            revert("post-commission setZkBurnVerifier MUST revert with DirectGovernanceDeprecated");
+        } catch {}
+    }
+
+    function test_zk_strict_mode_promotes_committee_checkpoint_root() public {
+        address[] memory comm = new address[](2);
+        comm[0] = attester1;
+        comm[1] = attester2;
+        MosooZkBurnVerifier transVerifier = new MosooZkBurnVerifier(
+            address(risc0),
+            OUTBOUND_IMAGE_ID,
+            STATE_IMAGE_ID,
+            address(locker),
+            SOURCE_INSTANCE,
+            GENESIS_ROOT,
+            GENESIS_SLOT,
+            false,
+            comm,
+            2
+        );
+
+        // 1. Committee checkpoints canonical root at slot 81_700 while in transitional mode
+        bytes32 cpRoot = keccak256("committee_canonical_root_81700");
+        uint64 cpSlot = 81_700;
+        bytes32 cpStruct = keccak256(
+            abi.encode(
+                transVerifier.LEZ_STATE_ROOT_TYPEHASH(),
+                SOURCE_INSTANCE,
+                cpRoot,
+                cpSlot
+            )
+        );
+        bytes32 cpDigest = keccak256(abi.encodePacked("\x19\x01", transVerifier.DOMAIN_SEPARATOR(), cpStruct));
+        (uint8 v1, bytes32 r1, bytes32 s1) = vm.sign(ATTESTER1_PK, cpDigest);
+        (uint8 v2, bytes32 r2, bytes32 s2) = vm.sign(ATTESTER2_PK, cpDigest);
+        bytes[] memory sigs = new bytes[](2);
+        if (attester1 < attester2) {
+            sigs[0] = abi.encodePacked(r1, s1, v1);
+            sigs[1] = abi.encodePacked(r2, s2, v2);
+        } else {
+            sigs[0] = abi.encodePacked(r2, s2, v2);
+            sigs[1] = abi.encodePacked(r1, s1, v1);
+        }
+        transVerifier.registerCommitteeStateRoot(SOURCE_INSTANCE, cpRoot, cpSlot, sigs);
+        assertFalse(transVerifier.isPureZkRoot(cpRoot), "committee root starts non-pure-ZK");
+
+        // 2. Owner enables strict ZK mode, rolling tip back to GENESIS_ROOT
+        transVerifier.enableZkStrictMode();
+        assertEq(transVerifier.latestProvenRoot(), GENESIS_ROOT, "strict mode rolls tip back to pure-ZK root");
+
+        // 3. Prover advances pure-ZK tip from GENESIS_ROOT through cpRoot (MUST NOT deadlock)
+        bytes memory stateJournal = _encodeStateJournal(
+            block.chainid,
+            address(transVerifier),
+            SOURCE_INSTANCE,
+            GENESIS_ROOT,
+            cpRoot,
+            GENESIS_SLOT,
+            cpSlot
+        );
+        bytes memory stateSeal = risc0.expectedSeal(STATE_IMAGE_ID, sha256(stateJournal));
+        transVerifier.advanceLezStateRootWithProof(stateSeal, stateJournal);
+
+        assertTrue(transVerifier.isPureZkRoot(cpRoot), "promoted root MUST now be pure-ZK");
+        assertEq(transVerifier.latestPureZkRoot(), cpRoot, "pure-ZK tip MUST advance to promoted root");
+        assertEq(uint256(transVerifier.latestPureZkSlot()), uint256(cpSlot), "pure-ZK slot MUST advance");
     }
 }

@@ -227,7 +227,16 @@ contract MosooZkBurnVerifier is IMosooZkBurnVerifier {
         }
         if (newStateRoot == bytes32(0) || newStateRoot == prevStateRoot) revert InvalidStateRoot();
         if (prevSlot != rootSlot[prevStateRoot] || newSlot <= prevSlot) revert InvalidSlotProgression();
-        if (acceptedLezStateRoots[newStateRoot]) revert InvalidStateRoot();
+        if (acceptedLezStateRoots[newStateRoot]) {
+            if (
+                !parentPureZk
+                    || isPureZkRoot[newStateRoot]
+                    || rootOrigin[newStateRoot] != RootOrigin.CommitteeCheckpoint
+                    || rootSlot[newStateRoot] != newSlot
+            ) {
+                revert InvalidStateRoot();
+            }
+        }
 
         riscZeroVerifier.verify(stateSeal, lezStateTransitionImageId, sha256(stateJournal));
 

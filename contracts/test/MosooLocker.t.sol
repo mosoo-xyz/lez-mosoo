@@ -1186,4 +1186,108 @@ contract MosooLockerTest is Test {
             "Sepolia USDC large threshold mismatch"
         );
     }
+
+    function test_rolling_limit_reduction_and_merkle_bounds() public {
+        // 1. Verify inclusion rejects EMPTY_LEAF_HASH and leafIndex >= 2^20 even on a deposited root
+        bytes32 c0 = keccak256("valid_leaf_for_bounds");
+        vm.prank(user);
+        (, bytes32 root0) = locker.depositShieldedETH{value: 1 ether}(c0);
+        bytes32[20] memory siblings;
+        for (uint32 i = 0; i < 20; i++) {
+            siblings[i] = locker.emptyHashAtLevel(i);
+        }
+        assertFalse(
+            locker.verifyCommitmentInclusion(keccak256("mosoo_empty_leaf_v1"), 1, siblings, root0),
+            "EMPTY_LEAF_HASH must never validate inclusion"
+        );
+        assertFalse(
+            locker.verifyCommitmentInclusion(c0, uint32(1) << 20, siblings, root0),
+            "out-of-bounds leafIndex >= 2^20 must be rejected"
+        );
+
+        // 2. Propose lowering 24h limit to 2 ETH, withdraw 5 ETH near end of timelock, then execute limit reduction
+        vm.deal(user, 20 ether);
+        vm.prank(user);
+        locker.depositShieldedETH{value: 10 ether}(keccak256("rolling_underflow_dep"));
+
+        locker.proposeDailyWithdrawalLimitETH(2 ether);
+        vm.warp(block.timestamp + locker.GOVERNANCE_TIMELOCK_DELAY() - 100);
+
+        bytes32 burn1 = keccak256("rolling_burn_1");
+        bytes32 srcInst = bytes32(uint256(0x7777));
+        bytes32 sh1 = keccak256(
+            abi.encode(locker.SHIELDED_BURN_ETH_TYPEHASH(), burn1, srcInst, user, 5 ether)
+        );
+        (uint8 v1, bytes32 r1, bytes32 s1) = vm.sign(
+            attesterPk,
+            keccak256(abi.encodePacked("\x19\x01", locker.DOMAIN_SEPARATOR(), sh1))
+        );
+        bytes[] memory sig1 = new bytes[](1);
+        sig1[0] = abi.encodePacked(r1, s1, v1);
+        locker.unlockShieldedETH(burn1, srcInst, 5 ether, payable(user), sig1);
+
+        vm.warp(block.timestamp + 101);
+        locker.executeDailyWithdrawalLimitETH();
+
+        // Subsequent withdrawal while rolling (5 ETH) > limit (2 ETH) must revert cleanly with DailyLimitExceeded, not Panic(0x11)
+        bytes32 burn2 = keccak256("rolling_burn_2");
+        bytes32 sh2 = keccak256(
+            abi.encode(locker.SHIELDED_BURN_ETH_TYPEHASH(), burn2, srcInst, user, 1 ether)
+        );
+        (uint8 v2, bytes32 r2, bytes32 s2) = vm.sign(
+            attesterPk,
+            keccak256(abi.encodePacked("\x19\x01", locker.DOMAIN_SEPARATOR(), sh2))
+        );
+        bytes[] memory sig2 = new bytes[](1);
+        sig2[0] = abi.encodePacked(r2, s2, v2);
+        try locker.unlockShieldedETH(burn2, srcInst, 1 ether, payable(user), sig2) {
+            revert("must revert when rolling > limit");
+        } catch (bytes memory revertData) {
+            assertEq(bytes4(revertData), MosooLocker.DailyLimitExceeded.selector, "expected DailyLimitExceeded, not Panic");
+        }
+    }
+
+    function test_queued_large_withdrawal_survives_threshold_increase() public {
+        locker.proposeDailyWithdrawalLimitERC20(address(token), 50_000 ether);
+        locker.setLargeWithdrawalThresholdERC20(address(token), 10_000 ether);
+        vm.warp(block.timestamp + locker.GOVERNANCE_TIMELOCK_DELAY() + 1);
+        locker.executeDailyWithdrawalLimitERC20(address(token));
+
+        uint256 amt = 15_000 ether;
+        vm.prank(user);
+        token.approve(address(locker), amt);
+        vm.prank(user);
+        locker.depositShieldedERC20(address(token), amt, keccak256("queued_thresh_dep"));
+
+        bytes32 burnId = keccak256("queued_thresh_burn");
+        bytes32 srcInst = bytes32(uint256(0x8888));
+        bytes32 sh = keccak256(
+            abi.encode(locker.SHIELDED_BURN_ERC20_TYPEHASH(), burnId, srcInst, address(token), user, amt)
+        );
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(
+            attesterPk,
+            keccak256(abi.encodePacked("\x19\x01", locker.DOMAIN_SEPARATOR(), sh))
+        );
+        bytes[] memory sigs = new bytes[](1);
+        sigs[0] = abi.encodePacked(r, s, v);
+
+        // Queue 15k token withdrawal while threshold is 10k
+        locker.unlockShieldedERC20(burnId, srcInst, address(token), amt, user, sigs);
+        uint256 unlockTime = locker.queuedWithdrawalUnlockTime(burnId);
+        assertTrue(unlockTime > block.timestamp, "must queue at 10k threshold");
+
+        // Governance raises threshold to 25k before delay elapses
+        locker.setLargeWithdrawalThresholdERC20(address(token), 25_000 ether);
+
+        // Must STILL enforce remaining queue delay rather than bypassing early
+        try locker.unlockShieldedERC20(burnId, srcInst, address(token), amt, user, sigs) {
+            revert("already-queued withdrawal must not bypass remaining delay");
+        } catch {}
+
+        // After delay passes, settlement clears queued state cleanly
+        vm.warp(unlockTime + 1);
+        locker.unlockShieldedERC20(burnId, srcInst, address(token), amt, user, sigs);
+        assertEq(locker.queuedWithdrawalUnlockTime(burnId), 0, "queued unlockTime must clear");
+        assertEq(locker.queuedWithdrawalPayloadHash(burnId), bytes32(0), "queued payloadHash must clear");
+    }
 }
