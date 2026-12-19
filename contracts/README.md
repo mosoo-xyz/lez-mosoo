@@ -19,8 +19,8 @@ The core vault and settlement contract deployed on Ethereum (Mainnet / Sepolia /
 
 - **Burn & Unlock Path (LEZ -> ETH / ERC-20)**:
   - **Trustless RISC Zero Outbound ZK Unlock (`MosooZkBurnVerifier.sol` + `MosooLocker.unlockShieldedWithZkProof`)**:
-    - `MosooZkBurnVerifier.sol` (`6,331 B`) implements `IRiscZeroVerifier` verification (`sha256(journal)` + immutable `outboundBurnImageId`, `lezStateTransitionImageId`, & `expectedSourceInstance`), permissionless chained LEZ state-root advancement (`advanceLezStateRootWithProof`, `224`-byte ABI) with non-launderable pure-ZK lineage tracking (`isPureZkRoot` & `latestPureZkRoot` rollback on `enableZkStrictMode`), strict upper-zero ABI padding validation (`288`-byte `OutboundBurnJournal`), and an irreversible `enableZkStrictMode()` latch.
-    - `MosooLocker.unlockShieldedWithZkProof(bytes seal, bytes journal)` (`24,374 B` EIP-170 runtime bytecode) delegates verification to the immutable `zkBurnVerifier` (bound directly in `constructor(address,address,address)` or one-time pre-commissioning initialized via `setZkBurnVerifier`, strictly non-replaceable post-binding) and enforces replay nullifiers, guardian vetoes, rolling daily caps, and 24h large-withdrawal delays. *(Pending live `IRiscZeroVerifier` router wiring and Sepolia redeployment; live Sepolia v4 `0xF94eA0F9...` currently uses the `2-of-2` attester path.)*
+    - `MosooZkBurnVerifier.sol` (`6,654 B`) implements `IRiscZeroVerifier` verification (`sha256(journal)` + immutable `outboundBurnImageId`, `lezStateTransitionImageId`, & `expectedSourceInstance`), permissionless chained LEZ state-root advancement (`advanceLezStateRootWithProof`, `224`-byte ABI) with non-launderable pure-ZK lineage tracking (`isPureZkRoot` & `latestPureZkRoot` rollback on `enableZkStrictMode`), strict upper-zero ABI padding validation (`288`-byte `OutboundBurnJournal`), 2-step ownership transfer, and an irreversible `enableZkStrictMode()` latch.
+    - `MosooLocker.unlockShieldedWithZkProof(bytes seal, bytes journal)` (`24,206 B` EIP-170 runtime bytecode) delegates verification to `zkBurnVerifier`, supports irreversible `enableZkOnlyMode()` committee sunsetting, per-token emergency pausing (`emergencyPauseToken`), per-asset denomination enforcement (`isAssetDenomination`), commissioned ERC-20 large-withdrawal queueing, permanent V1 legacy route removal, replay nullifiers, guardian vetoes, and rolling daily caps. *(Pending live `IRiscZeroVerifier` router wiring and Sepolia redeployment; live Sepolia v4 `0xF94eA0F9...` currently uses the `2-of-2` attester path.)*
   - **Shielded Attester Quorum Unlock (RFP-022)**:
     - `unlockShieldedETH(bytes32 burnNullifier, bytes32 sourceInstance, uint256 amount, address payable recipient, bytes[] signatures)` and `unlockShieldedERC20(...)` release funds using only an opaque `burnNullifier` without leaking `lezOwner`, `burnNonce`, or `lezSlot` on L1.
   - **Instance-Bound Explicit Unlock**:
@@ -55,7 +55,7 @@ The core vault and settlement contract deployed on Ethereum (Mainnet / Sepolia /
 
 ## EVM Verification & Foundry Testing
 
-The contract test suites are written in Solidity under [`test/MosooLocker.t.sol`](./test/MosooLocker.t.sol) (`27` tests) and [`test/MosooZkBurnVerifier.t.sol`](./test/MosooZkBurnVerifier.t.sol) (`4` tests) and configured via [`foundry.toml`](../foundry.toml).
+The contract test suites are written in Solidity under [`test/MosooLocker.t.sol`](./test/MosooLocker.t.sol) (`36` `MosooLockerTest` unit/fuzz + `1` `MosooLockerInvariantTest` stateful invariant suite across `3` invariants / `64` runs / `1,536` calls) and [`test/MosooZkBurnVerifier.t.sol`](./test/MosooZkBurnVerifier.t.sol) (`9` unit & fuzz tests) and configured via [`foundry.toml`](../foundry.toml).
 
 ```console
 # Run Solidity unit and fuzz tests with Foundry

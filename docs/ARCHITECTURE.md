@@ -66,16 +66,16 @@ lez-mosoo/
 │       ├── real_chain_vectors_tests.rs  # 4 tests on real Mainnet Fulu, Sepolia Gloas & Hoodi Fulu vectors
 │       └── ...                          # bridge (25), lc (22), privacy (6), seq (4), e2e (2)
 ├── daemon/                    # Autonomous consensus update daemon (`mosoo-daemon`)
-│   └── src/                   # main.rs (polling, jitter 1.0x–2.5x, proxy routing) + tests.rs (19 tests)
+│   └── src/                   # main.rs (polling, jitter 1.0x–2.5x, proxy routing) + tests.rs (20 tests)
 ├── cli/                       # Developer command-line interface (`mosoo-cli`)
 │   └── src/                   # main.rs, demo.rs, attest.rs, consensus.rs + tests.rs (8 tests)
 ├── consumers/                 # Reference consumer implementations
 │   ├── erc20-receiver/src/    # lib.rs + tests.rs (event-log proof consumer, shielded claims, nullifiers)
 │   └── ether-receiver/src/    # lib.rs + tests.rs (account balance / ETH deposit consumer, mETH ledger)
 ├── contracts/                 # Ethereum escrow & settlement contracts
-│   ├── MosooLocker.sol        # EIP-170 hardened v4 live on Sepolia (0xF94eA0F9...); source adds ZK unlock (24,374 B)
-│   ├── MosooZkBurnVerifier.sol# Modular RISC Zero IRiscZeroVerifier outbound burn & root verifier (6,331 B)
-│   └── test/                  # 35/35 Foundry tests (MosooLocker.t.sol 29 + MosooZkBurnVerifier.t.sol 6)
+│   ├── MosooLocker.sol        # EIP-170 hardened v4 live on Sepolia (0xF94eA0F9...); hardened v5 source (24,206 B)
+│   ├── MosooZkBurnVerifier.sol# Modular RISC Zero IRiscZeroVerifier outbound burn & root verifier (6,654 B)
+│   └── test/                  # 46/46 Foundry tests (MosooLockerTest 36 + MosooLockerInvariantTest 1 + MosooZkBurnVerifierTest 9)
 ├── vectors/                   # Live Ethereum Beacon Chain JSON fixtures (Sepolia Gloas, Hoodi Fulu)
 └── docs/                      # Architectural, deployment, migration, and security documentation
 ```

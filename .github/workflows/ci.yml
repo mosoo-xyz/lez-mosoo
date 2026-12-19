@@ -61,7 +61,7 @@ jobs:
       - name: Run 6/6 Privacy & Zero-Correlation Tests
         run: cargo test --test privacy_and_correlation_tests --verbose
 
-      - name: Run 19 Daemon Operational Tests (Beacon Parsing, Jitter, Competing-Update Recovery)
+      - name: Run 20 Daemon Operational Tests (Beacon Parsing, Jitter, Redaction, Health Endpoints)
         run: cargo test -p mosoo-daemon --verbose
 
       - name: Execute Live Empirical Benchmark Suite & Emit JSON Artifact
@@ -127,3 +127,4 @@ jobs:
         run: |
           python3 scripts/verify-evidence.py --manifest evidence/sequencer-harness-v04/run.tsv
           python3 scripts/test-evidence-mutation.py
+          python3 scripts/verify-mosoo-lez.py --allow-offline

@@ -211,7 +211,7 @@ async function main() {
     blockNumber: receipt.blockNumber,
     gasUsed: receipt.gasUsed.toString(),
     deployedAt: new Date().toISOString(),
-    rpcUsed: provider._getConnection().url || options.network
+    networkLabel: options.network
   };
 
   const manifestPath = path.join(deploymentsDir, `${options.network}.json`);

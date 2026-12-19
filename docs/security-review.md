@@ -41,7 +41,7 @@ This document describes the core security invariants enforced by Mosoo (`mosoo-c
 | Adversarial Mutation (`50`) | `mosoo-core/tests/adversarial_mutation_tests/` | Forged signatures, quorum deficits, period skips, Gloas RLP tampering, replay attacks, cross-stage job tampering, storage poisoning (`consensus_and_branches`, `state_and_replay`, `pipeline_and_storage`, `instance_and_config`) |
 | Two-Way Bridge (`25`) | `mosoo-core/tests/two_way_bridge_tests.rs` | Burn ID integrity, EIP-712 cross-contract replay rejection, rate limits, guardian veto paths, and RISC Zero outbound burn journal encoding |
 | Privacy & Correlation (`6`) | `mosoo-core/tests/privacy_and_correlation_tests.rs` | Confidential commitment blinding and `DepositCommitted` unlinkability guarantees |
-| Solidity Escrow & ZK Verifier (`35`) | `contracts/test/` | Foundry unit & fuzz tests against live EVM semantics (`MosooLocker.t.sol` 29 + `MosooZkBurnVerifier.t.sol` 6) |
+| Solidity Escrow & ZK Verifier (`46`) | `contracts/test/` | Foundry unit, fuzz, and invariant tests against live EVM semantics (`MosooLockerTest` 36 + `MosooLockerInvariantTest` 1 (`3` invariants / `64` runs) + `MosooZkBurnVerifierTest` 9) |
 | Evidence Mutation (`8`) | `scripts/test-evidence-mutation.py` | Tampered hashes, cycle caps, and missing artifacts rejected by `verify-evidence.py` |
 
 For exact suite counts and execution commands, see [`docs/TESTING.md`](TESTING.md).

@@ -3,7 +3,7 @@
 LEZ v0.3.1 Pure-Python Program Deployer (Mosoo RFP-021)
 ========================================================
 Implements the full LEZ public transaction protocol in Python:
-  - Ed25519 signing
+  - secp256k1 x-only keys & BIP-340 Schnorr signing (matching lee PrivateKey/WitnessSet)
   - Borsh serialization of PublicTransaction / Message / WitnessSet
   - program_loader WriteSegment + CreateHeader instructions
   - sendTransaction / getTransaction / getAccountBalance RPC calls
@@ -13,6 +13,7 @@ No Rust, no Docker, no RISC Zero toolchain required.
 Usage:
     python scripts/lez_deploy.py --elf artifacts/mosoo_lc.bin [--dry-run]
     python scripts/lez_deploy.py --check-balance
+    python scripts/lez_deploy.py --self-test
 
 Reference:
     Logos Execution Zone source: github.com/logos-blockchain/logos-execution-zone rev db66590
@@ -44,15 +45,6 @@ def b58decode(s):
 def b58encode(b):
     result = _b58_mod.b58encode(b)
     return result.decode() if isinstance(result, bytes) else result
-
-try:
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-    from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat, PrivateFormat, NoEncryption
-    HAS_CRYPTOGRAPHY = True
-except ImportError:
-    HAS_CRYPTOGRAPHY = False
-    print("[WARN] 'cryptography' not installed. Install with: pip install cryptography", file=sys.stderr)
-    sys.exit(1)
 
 # ---------------------------------------------------------------------------
 # Config
@@ -138,19 +130,115 @@ def wait_for_tx(tx_hash: str, timeout: int = 300) -> int | None:
 
 
 # ---------------------------------------------------------------------------
-# Ed25519 key management
+# secp256k1 x-only keys & BIP-340 Schnorr signing (matching LEE v0.3)
 # ---------------------------------------------------------------------------
+PUBLIC_ACCOUNT_ID_PREFIX = b"/LEE/v0.3/AccountId/Public/\x00\x00\x00\x00\x00"
+PUBLIC_MESSAGE_PREFIX = b"/LEE/v0.3/Message/Public/\x00\x00\x00\x00\x00\x00\x00"
+
+_SECP_P = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F
+_SECP_N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
+_SECP_GX = 0x79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798
+_SECP_GY = 0x483ADA7726A3C4655DA4FBFC0E1108A8FD17B448A68554199C47D08FFB10D4B8
+
+
+def _point_add(p1, p2):
+    if p1 is None:
+        return p2
+    if p2 is None:
+        return p1
+    x1, y1 = p1
+    x2, y2 = p2
+    if x1 == x2 and y1 != y2:
+        return None
+    if x1 == x2:
+        lam = (3 * x1 * x1 * pow(2 * y1, _SECP_P - 2, _SECP_P)) % _SECP_P
+    else:
+        lam = ((y2 - y1) * pow((x2 - x1) % _SECP_P, _SECP_P - 2, _SECP_P)) % _SECP_P
+    x3 = (lam * lam - x1 - x2) % _SECP_P
+    y3 = (lam * (x1 - x3) - y1) % _SECP_P
+    return (x3, y3)
+
+
+def _scalar_mult(k: int, point=(_SECP_GX, _SECP_GY)):
+    res = None
+    addend = point
+    while k:
+        if k & 1:
+            res = _point_add(res, addend)
+        addend = _point_add(addend, addend)
+        k >>= 1
+    return res
+
+
+def _lift_x(x: int):
+    if x >= _SECP_P:
+        return None
+    y_sq = (pow(x, 3, _SECP_P) + 7) % _SECP_P
+    y = pow(y_sq, (_SECP_P + 1) // 4, _SECP_P)
+    if (y * y) % _SECP_P != y_sq:
+        return None
+    return (x, _SECP_P - y if (y & 1) else y)
+
+
+def _tagged_hash(tag: str, msg: bytes) -> bytes:
+    tag_hash = hashlib.sha256(tag.encode("utf-8")).digest()
+    return hashlib.sha256(tag_hash + tag_hash + msg).digest()
+
+
+def verify_bip340_prehash(pub_x_bytes: bytes, msg32: bytes, sig64: bytes) -> bool:
+    if len(pub_x_bytes) != 32 or len(msg32) != 32 or len(sig64) != 64:
+        return False
+    p = _lift_x(int.from_bytes(pub_x_bytes, "big"))
+    if p is None:
+        return False
+    r = int.from_bytes(sig64[:32], "big")
+    s = int.from_bytes(sig64[32:], "big")
+    if r >= _SECP_P or s >= _SECP_N:
+        return False
+    e = int.from_bytes(_tagged_hash("BIP0340/challenge", sig64[:32] + pub_x_bytes + msg32), "big") % _SECP_N
+    neg_p = (p[0], _SECP_P - p[1])
+    r_pt = _point_add(_scalar_mult(s), _scalar_mult(e, neg_p))
+    return r_pt is not None and (r_pt[1] & 1) == 0 and r_pt[0] == r
+
+
 class LezKey:
     def __init__(self, privkey_hex: str):
         raw = bytes.fromhex(privkey_hex.removeprefix("0x"))
-        self._sk = Ed25519PrivateKey.from_private_bytes(raw)
-        pub_bytes = self._sk.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
-        self.public_bytes = pub_bytes          # 32 bytes
-        self.account_id   = b58encode(pub_bytes)   # base58
+        if len(raw) != 32:
+            raise ValueError(f"secp256k1 private key must be 32 bytes, got {len(raw)}")
+        d0 = int.from_bytes(raw, "big")
+        if not (1 <= d0 < _SECP_N):
+            raise ValueError("secp256k1 private key scalar out of curve order range")
+        px, py = _scalar_mult(d0)
+        self._d_even = (_SECP_N - d0) if (py & 1) else d0
+        self.public_bytes = px.to_bytes(32, "big")  # 32-byte x-only pubkey
+        self.account_id = b58encode(
+            hashlib.sha256(PUBLIC_ACCOUNT_ID_PREFIX + self.public_bytes).digest()
+        )
 
-    def sign(self, message: bytes) -> bytes:
-        """Returns 64-byte Ed25519 signature."""
-        return self._sk.sign(message)
+    def sign_prehash(self, msg32: bytes, aux_rand: bytes | None = None) -> bytes:
+        """Returns 64-byte BIP-340 Schnorr signature over 32-byte prehash."""
+        assert len(msg32) == 32, f"prehash must be 32 bytes, got {len(msg32)}"
+        aux = aux_rand if aux_rand is not None else secrets.token_bytes(32)
+        d_bytes = self._d_even.to_bytes(32, "big")
+        t = bytes(a ^ b for a, b in zip(d_bytes, _tagged_hash("BIP0340/aux", aux)))
+        rand = _tagged_hash("BIP0340/nonce", t + self.public_bytes + msg32)
+        k0 = int.from_bytes(rand, "big") % _SECP_N
+        if k0 == 0:
+            raise RuntimeError("degenerate BIP-340 nonce k0 == 0")
+        rx, ry = _scalar_mult(k0)
+        k = (_SECP_N - k0) if (ry & 1) else k0
+        rx_bytes = rx.to_bytes(32, "big")
+        e = int.from_bytes(
+            _tagged_hash("BIP0340/challenge", rx_bytes + self.public_bytes + msg32), "big"
+        ) % _SECP_N
+        s = (k + e * self._d_even) % _SECP_N
+        return rx_bytes + s.to_bytes(32, "big")
+
+    def sign(self, message_bytes: bytes) -> bytes:
+        """Signs LEE PublicTransaction Message bytes: sha256(PUBLIC_MESSAGE_PREFIX + message_bytes)."""
+        msg_hash = hashlib.sha256(PUBLIC_MESSAGE_PREFIX + message_bytes).digest()
+        return self.sign_prehash(msg_hash)
 
 
 # ---------------------------------------------------------------------------
@@ -285,80 +373,83 @@ def encode_public_transaction(message_bytes: bytes, witness_set_bytes: bytes) ->
 # Build & sign a program_loader public transaction
 # ---------------------------------------------------------------------------
 def build_program_loader_tx(
-    key: LezKey,
+    payer_key: LezKey,
     payer_id: str,
     instruction_data: bytes,
-    target_accounts: list,  # [(account_id_b58, is_signer)]
+    selector_ids: list[str],
+    extra_signers: list[tuple[LezKey, int]],
     gas_limit: int,
-    nonce: int,
+    payer_nonce: int,
     fee_state: dict,
 ) -> tuple[bytes, str]:
     """
-    Build a signed LEZ PublicTransaction calling program_loader.
-    
-    Returns (raw_borsh_bytes, tx_hash_hex)
-    
-    The signing key signs both as the payer and (for segment/header targets) as the account owner.
-    For WriteSegment: target is permissionless (no signature needed from target)
-    For CreateHeader: target must be is_authorized — target key must sign
-    
-    Here we use same key for payer AND target accounts (single deployer).
+    Build a signed LEZ v0.3.1 PublicTransaction calling program_loader.
+
+    Matches `programs/mosoo-lez-v03-cli/src/lez_client.rs::build_signed_tx`:
+      - Shard selectors cover every accessed account (`target`, optional `next_segment`, or `segments`)
+      - Nonces list `[target_nonce, ..., payer_nonce]`
+      - WitnessSet contains BIP-340 Schnorr signatures over `Message::hash()` in matching order
+      - Exact encoded transaction byte length is measured via two-pass fee reservation sizing
     """
     loader_id = PROGRAM_LOADER_ID
+    shard_selectors = [(acc_id, loader_id) for acc_id in selector_ids]
 
-    # Shard selectors: each target account selects the program_loader shard
-    shard_selectors = [(acc_id, loader_id) for acc_id, _ in target_accounts]
+    signers: list[LezKey] = []
+    nonces: list[int] = []
+    seen_ids: set[str] = set()
+    for sk, s_nonce in extra_signers:
+        if sk.account_id in seen_ids:
+            raise ValueError(f"duplicate extra signer {sk.account_id}")
+        seen_ids.add(sk.account_id)
+        signers.append(sk)
+        nonces.append(s_nonce)
+    if payer_id not in seen_ids:
+        seen_ids.add(payer_id)
+        signers.append(payer_key)
+        nonces.append(payer_nonce)
 
-    # Nonces: one per signer. The payer co-signs without joining shard selectors.
-    # payer's nonce is the only one needed (payer co-signs separately).
-    nonces = [nonce]
-
-    # Fee declaration
-    # max_fee = 2 * reserve; reserve = gas_limit * base_fee_exec + tx_bytes * base_fee_stor
     base_exec = fee_state["base_fee_exec"]
-    base_stor  = fee_state["base_fee_stor"]
-    # Rough tx size estimate (actual bytes computed after encoding, but we need max_fee before)
-    estimated_stor = len(instruction_data) + 500
-    reserve = gas_limit * base_exec + estimated_stor * base_stor
-    max_fee = reserve * 2
+    base_stor = fee_state["base_fee_stor"]
+    dummy_fee = encode_fee_declaration(payer_id, gas_limit, 0, (1 << 128) - 1)
+    dummy_msg = encode_message(
+        program_id_b58=loader_id,
+        shard_selectors=shard_selectors,
+        nonces=nonces,
+        instruction_data=instruction_data,
+        fee_declaration_bytes=dummy_fee,
+    )
+    dummy_witness = encode_witness_set([(sk.sign(dummy_msg), sk.public_bytes) for sk in signers])
+    data_bytes = len(encode_public_transaction(dummy_msg, dummy_witness))
 
+    reserve = gas_limit * base_exec + data_bytes * base_stor
+    max_fee = reserve * 2
     fee_decl = encode_fee_declaration(payer_id, gas_limit, 0, max_fee)
 
-    # Build message (without signature — to get bytes to sign)
     msg_bytes = encode_message(
-        program_id_b58    = loader_id,
-        shard_selectors   = shard_selectors,
-        nonces            = nonces,
-        instruction_data  = instruction_data,
-        fee_declaration_bytes = fee_decl,
+        program_id_b58=loader_id,
+        shard_selectors=shard_selectors,
+        nonces=nonces,
+        instruction_data=instruction_data,
+        fee_declaration_bytes=fee_decl,
     )
-
-    # Sign the message
-    # Both the payer and signers sign the same message bytes
-    sig = key.sign(msg_bytes)
-    pk  = key.public_bytes
-
-    # WitnessSet: list of (sig, pubkey) for each signer
-    # The payer co-signs without being in shard_selectors, so its sig goes in witness set
-    witness = encode_witness_set([(sig, pk)])
-
-    # Full transaction
+    witness = encode_witness_set([(sk.sign(msg_bytes), sk.public_bytes) for sk in signers])
     tx_bytes = encode_public_transaction(msg_bytes, witness)
 
     # TX hash = SHA-256 of tx_bytes AFTER the LeeTransaction variant tag byte
     tx_hash = hashlib.sha256(tx_bytes[1:]).hexdigest()
-
     return tx_bytes, tx_hash
 
 
 # ---------------------------------------------------------------------------
-# Generate fresh accounts (random 32-byte keys)
+# Generate fresh accounts (random valid secp256k1 keys)
 # ---------------------------------------------------------------------------
 def new_account(key: LezKey = None) -> tuple[str, LezKey]:
-    """Generate a new random Ed25519 keypair. Returns (account_id_b58, key)."""
-    raw = secrets.token_bytes(32)
-    k = LezKey(raw.hex())
-    return k.account_id, k
+    """Generate a new random secp256k1 LEE v0.3 keypair. Returns (account_id_b58, key)."""
+    while True:
+        priv_int = int.from_bytes(secrets.token_bytes(32), "big")
+        if 1 <= priv_int < _SECP_N:
+            k = LezKey(priv_int.to_bytes(32, "big").hex())
+            return k.account_id, k
 
 
 # ---------------------------------------------------------------------------
@@ -405,7 +496,20 @@ def deploy_program(elf_path: Path, key: LezKey, payer_id: str, dry_run: bool = F
         print(f"  Segment{i:2d}: {sid}")
 
     if dry_run:
-        print("\n  [DRY RUN] Not sending transactions.")
+        dummy_fee = {"base_fee_exec": 1, "base_fee_stor": 1, "height": 0}
+        first_inst = encode_write_segment(chunks[0], seg_ids[1] if n_segments > 1 else None)
+        first_selectors = [seg_ids[0]] + ([seg_ids[1]] if n_segments > 1 else [])
+        tx_preview, _ = build_program_loader_tx(
+            payer_key=key,
+            payer_id=payer_id,
+            instruction_data=first_inst,
+            selector_ids=first_selectors,
+            extra_signers=[(seg_keys[0][1], 0)],
+            gas_limit=GAS_WRITE_SEGMENT,
+            payer_nonce=0,
+            fee_state=dummy_fee,
+        )
+        print(f"\n  [DRY RUN] Verified signed BIP-340 tx preview ({len(tx_preview):,} bytes). No transactions sent.")
         return {"program_id": header_id, "segments": seg_ids, "dry_run": True}
 
     # Get fee state once
@@ -418,7 +522,8 @@ def deploy_program(elf_path: Path, key: LezKey, payer_id: str, dry_run: bool = F
     for i in range(n_segments - 1, -1, -1):
         next_seg = seg_ids[i + 1] if i + 1 < n_segments else None
         instruction_data = encode_write_segment(chunks[i], next_seg)
-        target_accounts  = [(seg_ids[i], True)]
+        selector_ids = [seg_ids[i]] + ([next_seg] if next_seg is not None else [])
+        extra_signers = [(seg_keys[i][1], 0)]
 
         print(f"\n  [segment {i}] chunk={len(chunks[i]):,}B  next={next_seg or 'None'}")
 
@@ -430,13 +535,14 @@ def deploy_program(elf_path: Path, key: LezKey, payer_id: str, dry_run: bool = F
             fee_state = get_fee_state()
 
             tx_bytes, tx_hash_local = build_program_loader_tx(
-                key             = key,
-                payer_id        = payer_id,
-                instruction_data= instruction_data,
-                target_accounts = target_accounts,
-                gas_limit       = GAS_WRITE_SEGMENT,
-                nonce           = nonce,
-                fee_state       = fee_state,
+                payer_key        = key,
+                payer_id         = payer_id,
+                instruction_data = instruction_data,
+                selector_ids     = selector_ids,
+                extra_signers    = extra_signers,
+                gas_limit        = GAS_WRITE_SEGMENT,
+                payer_nonce      = nonce,
+                fee_state        = fee_state,
             )
             tx_b58 = b58encode(tx_bytes)
 
@@ -460,21 +566,22 @@ def deploy_program(elf_path: Path, key: LezKey, payer_id: str, dry_run: bool = F
     # Create header
     print(f"\n  [header] first_segment={seg_ids[0]}")
     instruction_data = encode_create_header(seg_ids[0], immutable=False)
-    # Header target must be is_authorized — both header key and payer key sign
-    target_accounts = [(header_id, True)]
+    selector_ids = [header_id] + seg_ids
+    extra_signers = [(header_key, 0)]
 
     for attempt in range(1, 4):
         nonce = get_nonce(payer_id)
         fee_state = get_fee_state()
 
         tx_bytes, tx_hash_local = build_program_loader_tx(
-            key             = key,
-            payer_id        = payer_id,
-            instruction_data= instruction_data,
-            target_accounts = target_accounts,
-            gas_limit       = GAS_CREATE_HEADER,
-            nonce           = nonce,
-            fee_state       = fee_state,
+            payer_key        = key,
+            payer_id         = payer_id,
+            instruction_data = instruction_data,
+            selector_ids     = selector_ids,
+            extra_signers    = extra_signers,
+            gas_limit        = GAS_CREATE_HEADER,
+            payer_nonce      = nonce,
+            fee_state        = fee_state,
         )
         tx_b58 = b58encode(tx_bytes)
         print(f"    attempt {attempt}: nonce={nonce}, local_hash={tx_hash_local[:16]}...")
@@ -505,14 +612,47 @@ def deploy_program(elf_path: Path, key: LezKey, payer_id: str, dry_run: bool = F
 # ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
+def run_self_test() -> None:
+    """Offline cryptographic verification of LEE v0.3 AccountId & BIP-340 Schnorr signing."""
+    # BIP-340 Vector 0 (sk = 0x00..03)
+    k = LezKey("0000000000000000000000000000000000000000000000000000000000000003")
+    assert k.public_bytes.hex() == "f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9"
+    zero_msg = b"\x00" * 32
+    sig = k.sign_prehash(zero_msg, aux_rand=b"\x00" * 32)
+    assert verify_bip340_prehash(k.public_bytes, zero_msg, sig)
+    bad_sig = bytearray(sig)
+    bad_sig[0] ^= 0x01
+    assert not verify_bip340_prehash(k.public_bytes, zero_msg, bytes(bad_sig))
+
+    payer_id, payer_key = new_account()
+    seg_id, seg_key = new_account()
+    tx_bytes, tx_hash = build_program_loader_tx(
+        payer_key=payer_key,
+        payer_id=payer_id,
+        instruction_data=encode_write_segment(b"\xde\xad\xbe\xef", None),
+        selector_ids=[seg_id],
+        extra_signers=[(seg_key, 0)],
+        gas_limit=GAS_WRITE_SEGMENT,
+        payer_nonce=1,
+        fee_state={"base_fee_exec": 1, "base_fee_stor": 1, "height": 1},
+    )
+    assert tx_bytes[0] == 0x00 and len(tx_hash) == 64
+    print(f"[OK] LEE v0.3 BIP-340 Schnorr + AccountId + tx encoding self-test passed ({payer_id[:12]}...)")
+
+
 def main():
     parser = argparse.ArgumentParser(description="LEZ v0.3.1 Pure-Python Program Deployer (Mosoo)")
     parser.add_argument("--elf", help="Path to user ELF binary (or packed .bin)")
     parser.add_argument("--check-balance", action="store_true", help="Check payer balance and exit")
     parser.add_argument("--dry-run", action="store_true", help="Validate only, don't send txs")
+    parser.add_argument("--self-test", action="store_true", help="Run offline BIP-340 & AccountId self-test")
     parser.add_argument("--check-tx", help="Check if a tx hash is included")
     parser.add_argument("--decode-tx", help="Decode and show a live transaction by hash")
     args = parser.parse_args()
+
+    if args.self_test:
+        run_self_test()
+        return
 
     wallet = json.loads(WALLET_JSON.read_text())
     payer_id = wallet["accountId"]
@@ -570,6 +710,9 @@ def main():
         sys.exit(1)
 
     result = deploy_program(elf_path, key, payer_id, dry_run=args.dry_run)
+
+    if args.dry_run:
+        return
 
     # Save results
     EVIDENCE_DIR.mkdir(parents=True, exist_ok=True)

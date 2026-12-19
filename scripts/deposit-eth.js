@@ -168,12 +168,25 @@ async function main() {
   const abi = [
     'function depositShieldedETH(bytes32 commitment) external payable returns (uint64 nonce, uint32 leafIndex)',
     'function depositETH(bytes32 lezRecipient) external payable returns (uint64 nonce)',
+    'function shieldedDepositsOnly() external view returns (bool)',
     'function totalLockedETH() external view returns (uint256)',
     'event DepositCommitted(bytes32 indexed commitment, address indexed token, uint256 amount, uint32 indexed leafIndex, bytes32 newRoot, uint64 nonce)',
     'event DepositETH(address indexed sender, bytes32 indexed lezRecipient, uint256 amount, uint64 indexed nonce)'
   ];
 
   const contract = new ethers.Contract(options.locker, abi, signer);
+
+  if (!options.commitment) {
+    let shieldedOnly = false;
+    try {
+      shieldedOnly = await contract.shieldedDepositsOnly();
+    } catch (_) {}
+    if (shieldedOnly) {
+      console.error('[-] Error: This MosooLocker enforces shieldedDepositsOnly=true.');
+      console.error('    Pass --commitment <0x64HEX> to call depositShieldedETH instead of legacy depositETH.');
+      process.exit(1);
+    }
+  }
 
   console.log('\n[+] Broadcasting deposit transaction to Sepolia...');
   const tx = options.commitment

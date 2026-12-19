@@ -42,7 +42,7 @@ jobs:
         run: |
           mkdir -p dist/module
           cp docs/SPEL_IDL.md dist/module/INTERFACE.md
-          cp target/release/libmosoo_core.rlib dist/module/ 2>/dev/null || true
+          cp target/release/libmosoo_core.rlib dist/module/
           tar -czvf mosoo-lez-module.tar.gz -C dist/module .
           tar -czvf mosoo-cli-linux-x86_64.tar.gz -C target/release mosoo
 
