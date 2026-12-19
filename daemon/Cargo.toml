@@ -20,6 +20,7 @@ serde_json = { workspace = true }
 anyhow     = { workspace = true }
 rand       = { workspace = true }
 alloy      = { workspace = true }
+alloy-rlp  = { workspace = true }
 hex        = { workspace = true }
 sha2       = { workspace = true }
 reqwest    = { version = "0.12", features = ["json"] }

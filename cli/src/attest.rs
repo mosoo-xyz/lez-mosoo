@@ -150,10 +150,7 @@ pub(crate) fn run_attest(args: AttestArgs) -> anyhow::Result<()> {
     let (proof, execution_state_root, receipts_root, execution_block_hash) = if let Some(endpoint) =
         active_rpc
     {
-        let http = reqwest::blocking::Client::builder()
-            .timeout(Duration::from_secs(10))
-            .build()
-            .map_err(|e| anyhow::anyhow!("Failed to build HTTP client: {e}"))?;
+        let http = build_blocking_http_client(10)?;
 
         println!("    Connecting to live JSON-RPC node: {}", endpoint);
 
@@ -172,9 +169,7 @@ pub(crate) fn run_attest(args: AttestArgs) -> anyhow::Result<()> {
             .map_err(|e| anyhow::anyhow!("Live RPC unreachable at {}: {}", endpoint, e))?;
 
         let mut json_block: serde_json::Value = if resp_block.status().is_success() {
-            resp_block.json().map_err(|e| {
-                anyhow::anyhow!("Failed to parse JSON response from {}: {}", endpoint, e)
-            })?
+            read_json_bounded(resp_block, endpoint)?
         } else {
             serde_json::Value::Null
         };
@@ -203,9 +198,7 @@ pub(crate) fn run_attest(args: AttestArgs) -> anyhow::Result<()> {
                         resp_latest.status()
                     );
                 }
-                json_block = resp_latest.json().map_err(|e| {
-                    anyhow::anyhow!("Failed to parse JSON response from {}: {}", endpoint, e)
-                })?;
+                json_block = read_json_bounded(resp_latest, endpoint)?;
             } else {
                 anyhow::bail!(
                     "Trustless verification failed: 'finalized' block header is not available from JSON-RPC node.\n\
@@ -282,9 +275,7 @@ pub(crate) fn run_attest(args: AttestArgs) -> anyhow::Result<()> {
                 resp_proof.status()
             );
         }
-        let json_proof: serde_json::Value = resp_proof.json().map_err(|e| {
-            anyhow::anyhow!("Failed to parse JSON response from {}: {}", endpoint, e)
-        })?;
+        let json_proof: serde_json::Value = read_json_bounded(resp_proof, endpoint)?;
         if let Some(err) = json_proof.get("error").filter(|v| !v.is_null()) {
             anyhow::bail!("Live RPC execution error on eth_getProof: {}", err);
         }
@@ -474,9 +465,8 @@ pub(crate) fn run_attest(args: AttestArgs) -> anyhow::Result<()> {
                             resp_receipt.status()
                         );
                     }
-                    let json_receipt: serde_json::Value = resp_receipt.json().map_err(|e| {
-                        anyhow::anyhow!("Failed to parse receipt JSON from {endpoint}: {e}")
-                    })?;
+                    let json_receipt: serde_json::Value =
+                        read_json_bounded(resp_receipt, endpoint)?;
                     if let Some(err) = json_receipt.get("error").filter(|v| !v.is_null()) {
                         anyhow::bail!(
                             "Live RPC execution error on eth_getTransactionReceipt: {err}"
@@ -544,9 +534,12 @@ pub(crate) fn run_attest(args: AttestArgs) -> anyhow::Result<()> {
                                             .unwrap_or_default();
                                         let r_bytes = hex::decode(r_hex.trim_start_matches("0x"))
                                             .unwrap_or_default();
-                                        if s_bytes.len() >= 20 && r_bytes.len() == 32 {
+                                        if s_bytes.len() == 32
+                                            && s_bytes[0..12] == [0u8; 12]
+                                            && r_bytes.len() == 32
+                                        {
                                             let mut s_arr = [0u8; 20];
-                                            s_arr.copy_from_slice(&s_bytes[s_bytes.len() - 20..]);
+                                            s_arr.copy_from_slice(&s_bytes[12..32]);
                                             matched_sender = Some(Address::from(s_arr));
                                             let mut r_arr = [0u8; 32];
                                             r_arr.copy_from_slice(&r_bytes);
@@ -556,9 +549,9 @@ pub(crate) fn run_attest(args: AttestArgs) -> anyhow::Result<()> {
                                             {
                                                 let clean = t3_str.trim_start_matches("0x");
                                                 if let Ok(b) = hex::decode(clean) {
-                                                    if b.len() >= 8 {
+                                                    if b.len() == 32 && b[0..24] == [0u8; 24] {
                                                         let mut buf = [0u8; 8];
-                                                        buf.copy_from_slice(&b[b.len() - 8..]);
+                                                        buf.copy_from_slice(&b[24..32]);
                                                         matched_nonce = u64::from_be_bytes(buf);
                                                     }
                                                 }
@@ -568,9 +561,11 @@ pub(crate) fn run_attest(args: AttestArgs) -> anyhow::Result<()> {
                                             {
                                                 let clean = d_hex.trim_start_matches("0x");
                                                 if let Ok(b) = hex::decode(clean) {
-                                                    if b.len() >= 32 {
-                                                        matched_amount =
-                                                            Some(U256::from_be_slice(&b[0..32]));
+                                                    if b.len() == 32 {
+                                                        let amt = U256::from_be_slice(&b[0..32]);
+                                                        if !amt.is_zero() {
+                                                            matched_amount = Some(amt);
+                                                        }
                                                     }
                                                 }
                                             }
@@ -593,17 +588,17 @@ pub(crate) fn run_attest(args: AttestArgs) -> anyhow::Result<()> {
                                             .unwrap_or_default();
                                         let r_bytes = hex::decode(r_hex.trim_start_matches("0x"))
                                             .unwrap_or_default();
-                                        if s_bytes.len() >= 20
+                                        if tok_bytes.len() == 32
+                                            && tok_bytes[0..12] == [0u8; 12]
+                                            && s_bytes.len() == 32
+                                            && s_bytes[0..12] == [0u8; 12]
                                             && r_bytes.len() == 32
-                                            && tok_bytes.len() >= 20
                                         {
                                             let mut tok_arr = [0u8; 20];
-                                            tok_arr.copy_from_slice(
-                                                &tok_bytes[tok_bytes.len() - 20..],
-                                            );
+                                            tok_arr.copy_from_slice(&tok_bytes[12..32]);
                                             matched_token = Some(Address::from(tok_arr));
                                             let mut s_arr = [0u8; 20];
-                                            s_arr.copy_from_slice(&s_bytes[s_bytes.len() - 20..]);
+                                            s_arr.copy_from_slice(&s_bytes[12..32]);
                                             matched_sender = Some(Address::from(s_arr));
                                             let mut r_arr = [0u8; 32];
                                             r_arr.copy_from_slice(&r_bytes);
@@ -613,11 +608,11 @@ pub(crate) fn run_attest(args: AttestArgs) -> anyhow::Result<()> {
                                             {
                                                 let clean = d_hex.trim_start_matches("0x");
                                                 if let Ok(b) = hex::decode(clean) {
-                                                    if b.len() >= 32 {
-                                                        matched_amount =
-                                                            Some(U256::from_be_slice(&b[0..32]));
-                                                    }
-                                                    if b.len() >= 64 {
+                                                    if b.len() == 64 && b[32..56] == [0u8; 24] {
+                                                        let amt = U256::from_be_slice(&b[0..32]);
+                                                        if !amt.is_zero() {
+                                                            matched_amount = Some(amt);
+                                                        }
                                                         let mut buf = [0u8; 8];
                                                         buf.copy_from_slice(&b[56..64]);
                                                         matched_nonce = u64::from_be_bytes(buf);
@@ -1071,9 +1066,7 @@ pub(crate) fn run_attest(args: AttestArgs) -> anyhow::Result<()> {
             "  - Committee Source:          Live Beacon REST API query to {}",
             rpc
         );
-        let client = reqwest::blocking::Client::builder()
-            .timeout(std::time::Duration::from_secs(10))
-            .build()?;
+        let client = build_blocking_http_client(10)?;
         let url = format!(
             "{}/eth/v1/beacon/light_client/bootstrap/0x{}",
             rpc.trim_end_matches('/'),
@@ -1090,7 +1083,7 @@ pub(crate) fn run_attest(args: AttestArgs) -> anyhow::Result<()> {
                 url
             );
         }
-        let json_val: serde_json::Value = resp.json()?;
+        let json_val: serde_json::Value = read_json_bounded(resp, &url)?;
         let comm_val = json_val
             .pointer("/data/current_sync_committee")
             .ok_or_else(|| {
@@ -1342,9 +1335,7 @@ pub(crate) fn run_attest(args: AttestArgs) -> anyhow::Result<()> {
             if args.dry_run || args.demo {
                 anyhow::bail!("Cannot --broadcast while --dry-run or --demo is active");
             }
-            let client = reqwest::blocking::Client::builder()
-                .timeout(std::time::Duration::from_secs(15))
-                .build()?;
+            let client = build_blocking_http_client(15)?;
             let rpc_payload = serde_json::json!({
                 "jsonrpc": "2.0",
                 "method": "lez_sendTransaction",
@@ -1376,9 +1367,7 @@ pub(crate) fn run_attest(args: AttestArgs) -> anyhow::Result<()> {
                     resp.status()
                 );
             }
-            let resp_json: serde_json::Value = resp.json().map_err(|e| {
-                anyhow::anyhow!("Failed to parse LEZ sequencer broadcast response: {}", e)
-            })?;
+            let resp_json: serde_json::Value = read_json_bounded(resp, "LEZ sequencer broadcast")?;
             if let Some(err) = resp_json.get("error").filter(|v| !v.is_null()) {
                 anyhow::bail!("LEZ sequencer error on attest_state broadcast: {}", err);
             }

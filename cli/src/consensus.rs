@@ -286,10 +286,7 @@ pub(crate) fn run_submit_update(
             sender_addr
         );
 
-        let http = reqwest::blocking::Client::builder()
-            .timeout(Duration::from_secs(8))
-            .build()
-            .map_err(|e| anyhow::anyhow!("Failed to build HTTP client: {e}"))?;
+        let http = crate::demo::build_blocking_http_client(8)?;
 
         // Stage 1: BeginUpdate
         println!("[*] Step 1/3: Broadcasting BeginUpdate to {}...", lez_rpc);
@@ -332,9 +329,7 @@ pub(crate) fn run_submit_update(
                 resp1.status()
             );
         }
-        let json1: serde_json::Value = resp1
-            .json()
-            .map_err(|e| anyhow::anyhow!("Failed to parse BeginUpdate response: {e}"))?;
+        let json1: serde_json::Value = crate::demo::read_json_bounded(resp1, "BeginUpdate")?;
         if let Some(err) = json1.get("error").filter(|v| !v.is_null()) {
             anyhow::bail!("LEZ sequencer error on BeginUpdate: {err}");
         }
@@ -384,9 +379,7 @@ pub(crate) fn run_submit_update(
                 resp2.status()
             );
         }
-        let json2: serde_json::Value = resp2
-            .json()
-            .map_err(|e| anyhow::anyhow!("Failed to parse MillerUpdate response: {e}"))?;
+        let json2: serde_json::Value = crate::demo::read_json_bounded(resp2, "MillerUpdate")?;
         if let Some(err) = json2.get("error").filter(|v| !v.is_null()) {
             anyhow::bail!("LEZ sequencer error on MillerUpdate: {err}");
         }
@@ -436,9 +429,7 @@ pub(crate) fn run_submit_update(
                 resp3.status()
             );
         }
-        let json3: serde_json::Value = resp3
-            .json()
-            .map_err(|e| anyhow::anyhow!("Failed to parse FinishUpdate response: {e}"))?;
+        let json3: serde_json::Value = crate::demo::read_json_bounded(resp3, "FinishUpdate")?;
         if let Some(err) = json3.get("error").filter(|v| !v.is_null()) {
             anyhow::bail!("LEZ sequencer error on FinishUpdate: {err}");
         }
@@ -787,14 +778,12 @@ pub(crate) fn run_verify_checkpoint(
         println!("    [Live Query] GET {}/eth/v1/beacon/headers/head", rpc);
         println!("    [TLS Guard] Standard strict certificate verification active");
 
-        let client = reqwest::blocking::Client::builder()
-            .timeout(std::time::Duration::from_secs(10))
-            .build()?;
+        let client = crate::demo::build_blocking_http_client(10)?;
         let head_url = format!("{}/eth/v1/beacon/headers/head", rpc.trim_end_matches('/'));
         match client.get(&head_url).send() {
             Ok(resp) => {
                 if resp.status().is_success() {
-                    if let Ok(json_val) = resp.json::<serde_json::Value>() {
+                    if let Ok(json_val) = crate::demo::read_json_bounded(resp, &head_url) {
                         if let Some(slot_str) = json_val
                             .pointer("/data/header/message/slot")
                             .and_then(|v| v.as_str())
@@ -814,7 +803,9 @@ pub(crate) fn run_verify_checkpoint(
                         );
                         if let Ok(chk_resp) = client.get(&checkpoint_url).send() {
                             if chk_resp.status().is_success() {
-                                if let Ok(chk_json) = chk_resp.json::<serde_json::Value>() {
+                                if let Ok(chk_json) =
+                                    crate::demo::read_json_bounded(chk_resp, &checkpoint_url)
+                                {
                                     if let Some(root_str) =
                                         chk_json.pointer("/data/root").and_then(|v| v.as_str())
                                     {

@@ -20,7 +20,7 @@ use std::time::Duration;
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
-#[derive(Parser, Debug, Clone)]
+#[derive(Parser, Clone)]
 #[command(
     name = "mosoo-daemon",
     about = "Permissionless Ethereum -> LEZ consensus update submitter for Mosoo",
@@ -84,6 +84,54 @@ pub struct Cli {
     pub health_port: Option<u16>,
 }
 
+pub const MAX_DAEMON_HTTP_BYTES: usize = 16 * 1024 * 1024;
+
+/// Redacts userinfo, query tokens, and sensitive RPC path segments when formatting URLs for logs.
+pub fn redact_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let without_frag = trimmed.split('#').next().unwrap_or(trimmed);
+    let without_query = without_frag.split('?').next().unwrap_or(without_frag);
+    let Some(scheme_idx) = without_query.find("://") else {
+        return "<redacted-url>".to_string();
+    };
+    let scheme = &without_query[..scheme_idx + 3];
+    let rest = &without_query[scheme_idx + 3..];
+    let authority_end = rest.find('/').unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let host_port = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    let path = &rest[authority_end..];
+    if path.is_empty() || path == "/" {
+        format!("{scheme}{host_port}")
+    } else {
+        format!("{scheme}{host_port}/<redacted>")
+    }
+}
+
+impl std::fmt::Debug for Cli {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Cli")
+            .field("eth_consensus_rpc", &redact_url(&self.eth_consensus_rpc))
+            .field("eth_execution_rpc", &redact_url(&self.eth_execution_rpc))
+            .field("eth_chain_id", &self.eth_chain_id)
+            .field("lez_rpc_url", &redact_url(&self.lez_rpc_url))
+            .field(
+                "lez_private_key",
+                &self.lez_private_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "logos_ethereum_core_rpc",
+                &self.logos_ethereum_core_rpc.as_deref().map(redact_url),
+            )
+            .field("poll_interval_secs", &self.poll_interval_secs)
+            .field("log_format", &self.log_format)
+            .field("log_level", &self.log_level)
+            .field("health_port", &self.health_port)
+            .finish()
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct DaemonHealthState {
     pub ready: std::sync::atomic::AtomicBool,
@@ -110,7 +158,21 @@ impl DaemonHealthState {
             }
             "/metrics" => {
                 let body = format!(
-                    "mosoo_daemon_ready {}\nmosoo_daemon_polls_total {}\nmosoo_daemon_submissions_total {}\nmosoo_daemon_errors_total {}\nmosoo_daemon_last_slot {}\n",
+                    "# HELP mosoo_daemon_ready Whether the daemon has completed at least one healthy RPC poll (1 = ready, 0 = not ready)\n\
+                     # TYPE mosoo_daemon_ready gauge\n\
+                     mosoo_daemon_ready {}\n\
+                     # HELP mosoo_daemon_polls_total Total polling cycles executed\n\
+                     # TYPE mosoo_daemon_polls_total counter\n\
+                     mosoo_daemon_polls_total {}\n\
+                     # HELP mosoo_daemon_submissions_total Total finalized consensus updates submitted to LEZ\n\
+                     # TYPE mosoo_daemon_submissions_total counter\n\
+                     mosoo_daemon_submissions_total {}\n\
+                     # HELP mosoo_daemon_errors_total Total failed polling cycles\n\
+                     # TYPE mosoo_daemon_errors_total counter\n\
+                     mosoo_daemon_errors_total {}\n\
+                     # HELP mosoo_daemon_last_slot Highest finalized Ethereum slot observed or submitted\n\
+                     # TYPE mosoo_daemon_last_slot gauge\n\
+                     mosoo_daemon_last_slot {}\n",
                     u8::from(self.ready.load(Ordering::Relaxed)),
                     self.polls_total.load(Ordering::Relaxed),
                     self.submissions_total.load(Ordering::Relaxed),
@@ -151,8 +213,8 @@ async fn main() -> anyhow::Result<()> {
 
     info!(
         chain_id = cli.eth_chain_id,
-        consensus_rpc = %cli.eth_consensus_rpc,
-        lez_rpc = %cli.lez_rpc_url,
+        consensus_rpc = %redact_url(&cli.eth_consensus_rpc),
+        lez_rpc = %redact_url(&cli.lez_rpc_url),
         poll_secs = cli.poll_interval_secs,
         "Mosoo consensus update daemon started"
     );
@@ -160,9 +222,54 @@ async fn main() -> anyhow::Result<()> {
     run_daemon(&cli).await
 }
 
+async fn read_bounded_bytes(mut resp: reqwest::Response, url: &str) -> anyhow::Result<Vec<u8>> {
+    if let Some(len) = resp.content_length() {
+        if len > MAX_DAEMON_HTTP_BYTES as u64 {
+            anyhow::bail!(
+                "HTTP response Content-Length ({len} bytes) from {} exceeds {} byte cap",
+                redact_url(url),
+                MAX_DAEMON_HTTP_BYTES
+            );
+        }
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| {
+        anyhow::anyhow!(
+            "Failed reading HTTP body chunk from {}: {}",
+            redact_url(url),
+            e
+        )
+    })? {
+        if buf.len().saturating_add(chunk.len()) > MAX_DAEMON_HTTP_BYTES {
+            anyhow::bail!(
+                "HTTP response body from {} exceeds {} byte cap",
+                redact_url(url),
+                MAX_DAEMON_HTTP_BYTES
+            );
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+async fn read_bounded_json<T: serde::de::DeserializeOwned>(
+    resp: reqwest::Response,
+    url: &str,
+) -> anyhow::Result<T> {
+    let bytes = read_bounded_bytes(resp, url).await?;
+    serde_json::from_slice(&bytes).map_err(|e| {
+        anyhow::anyhow!(
+            "Failed parsing JSON response from {}: {}",
+            redact_url(url),
+            e
+        )
+    })
+}
+
 pub async fn run_daemon(cli: &Cli) -> anyhow::Result<()> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::none())
         .build()?;
 
     if cli.lez_private_key.is_none() {
@@ -265,11 +372,11 @@ async fn daemon_loop(
     health: std::sync::Arc<DaemonHealthState>,
 ) -> anyhow::Result<()> {
     use std::sync::atomic::Ordering;
-    health.ready.store(true, Ordering::Relaxed);
     loop {
         health.polls_total.fetch_add(1, Ordering::Relaxed);
         match try_submit_update(cli, client).await {
             Ok(SubmitResult::Submitted { slot }) => {
+                health.ready.store(true, Ordering::Relaxed);
                 health.submissions_total.fetch_add(1, Ordering::Relaxed);
                 health.last_slot.store(slot, Ordering::Relaxed);
                 info!(
@@ -278,6 +385,7 @@ async fn daemon_loop(
                 );
             }
             Ok(SubmitResult::AlreadyUpToDate { lez_slot, eth_slot }) => {
+                health.ready.store(true, Ordering::Relaxed);
                 health
                     .last_slot
                     .store(lez_slot.max(eth_slot), Ordering::Relaxed);
@@ -288,6 +396,7 @@ async fn daemon_loop(
                 );
             }
             Ok(SubmitResult::JobAlreadyOpen { slot }) => {
+                health.ready.store(true, Ordering::Relaxed);
                 info!(
                     slot = slot,
                     "Verification job already open on LEZ by peer operator; skipping"
@@ -296,8 +405,10 @@ async fn daemon_loop(
             Err(e) => {
                 let err_msg = e.to_string();
                 if err_msg.contains("JobAlreadyOpen") {
+                    health.ready.store(true, Ordering::Relaxed);
                     info!("Verification job already open on LEZ by peer operator; skipping");
                 } else {
+                    health.ready.store(false, Ordering::Relaxed);
                     health.errors_total.fetch_add(1, Ordering::Relaxed);
                     error!(error = %e, "Transient failure in update loop; applying retry backoff");
                 }
@@ -435,7 +546,7 @@ pub async fn query_active_job(
         .map_err(|e| {
             anyhow::anyhow!(
                 "Network error querying active job from LEZ RPC {}: {}",
-                cli.lez_rpc_url,
+                redact_url(&cli.lez_rpc_url),
                 e
             )
         })?;
@@ -447,35 +558,38 @@ pub async fn query_active_job(
         );
     }
 
-    let json: serde_json::Value = resp.json().await.map_err(|e| {
-        anyhow::anyhow!("Failed parsing JSON response from lez_getActiveJob: {}", e)
-    })?;
+    let json: serde_json::Value = read_bounded_json(resp, &cli.lez_rpc_url).await?;
 
     if let Some(err) = json.get("error").filter(|v| !v.is_null()) {
         anyhow::bail!("LEZ RPC error on lez_getActiveJob: {}", err);
     }
 
     if let Some(result) = json.get("result").filter(|v| !v.is_null()) {
-        if let Some(nonce) = result.get("job_nonce").and_then(|n| n.as_u64()) {
-            let stage = result
-                .get("stage")
-                .and_then(|s| s.as_str())
-                .ok_or_else(|| {
-                    anyhow::anyhow!("Active job payload missing mandatory 'stage' field")
-                })?
-                .to_string();
-            let target_slot = result
-                .get("target_slot")
-                .and_then(|s| s.as_u64())
-                .ok_or_else(|| {
-                    anyhow::anyhow!("Active job payload missing mandatory 'target_slot' field")
-                })?;
-            return Ok(Some(OpenJobStatus {
-                job_nonce: nonce,
-                stage,
-                target_slot,
-            }));
+        if result.as_object().is_some_and(|m| m.is_empty()) {
+            return Ok(None);
         }
+        let nonce = result
+            .get("job_nonce")
+            .and_then(|n| n.as_u64())
+            .ok_or_else(|| {
+                anyhow::anyhow!("Active job payload missing mandatory numeric 'job_nonce' field")
+            })?;
+        let stage = result
+            .get("stage")
+            .and_then(|s| s.as_str())
+            .ok_or_else(|| anyhow::anyhow!("Active job payload missing mandatory 'stage' field"))?
+            .to_string();
+        let target_slot = result
+            .get("target_slot")
+            .and_then(|s| s.as_u64())
+            .ok_or_else(|| {
+                anyhow::anyhow!("Active job payload missing mandatory 'target_slot' field")
+            })?;
+        return Ok(Some(OpenJobStatus {
+            job_nonce: nonce,
+            stage,
+            target_slot,
+        }));
     }
     Ok(None)
 }
@@ -492,8 +606,8 @@ pub async fn resume_open_job(
         "Resuming unfinalized verification job from previous daemon run"
     );
 
-    match job.stage.as_str() {
-        "begin" | "miller" => {
+    match job.stage.trim().to_ascii_lowercase().as_str() {
+        "begin" | "miller" | "awaiting_miller" | "pending_miller" | "begin_done" => {
             info!(job_nonce = job.job_nonce, "Resuming Tx 2/3: MillerUpdate");
             submit_miller(cli, client, job.job_nonce).await?;
             tokio::time::sleep(Duration::from_millis(500)).await;
@@ -504,12 +618,18 @@ pub async fn resume_open_job(
                 slot: job.target_slot,
             })
         }
-        "finish" => {
+        "finish" | "awaiting_finish" | "pending_finish" | "miller_done" | "miller_completed" => {
             info!(job_nonce = job.job_nonce, "Resuming Tx 3/3: FinishUpdate");
             submit_finish(cli, client, job.job_nonce).await?;
             Ok(SubmitResult::Submitted {
                 slot: job.target_slot,
             })
+        }
+        "done" => {
+            anyhow::bail!(
+                "Active job {} is already in terminal 'done' stage",
+                job.job_nonce
+            );
         }
         other => {
             anyhow::bail!("Unrecognized open job stage: {}", other);
@@ -658,20 +778,23 @@ pub async fn fetch_lez_head_slot(cli: &Cli, client: &reqwest::Client) -> anyhow:
         .json(&payload)
         .send()
         .await
-        .map_err(|e| anyhow::anyhow!("LEZ endpoint unreachable at {}: {}", cli.lez_rpc_url, e))?;
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "LEZ endpoint unreachable at {}: {}",
+                redact_url(&cli.lez_rpc_url),
+                e
+            )
+        })?;
 
     if !resp.status().is_success() {
         anyhow::bail!(
             "LEZ endpoint returned HTTP {}: {}",
             resp.status(),
-            cli.lez_rpc_url
+            redact_url(&cli.lez_rpc_url)
         );
     }
 
-    let json: serde_json::Value = resp
-        .json()
-        .await
-        .map_err(|e| anyhow::anyhow!("Failed to parse LEZ slot response: {}", e))?;
+    let json: serde_json::Value = read_bounded_json(resp, &cli.lez_rpc_url).await?;
 
     if let Some(err) = json.get("error").filter(|v| !v.is_null()) {
         anyhow::bail!("LEZ RPC returned error for lez_getInstanceSlot: {}", err);
@@ -680,7 +803,7 @@ pub async fn fetch_lez_head_slot(cli: &Cli, client: &reqwest::Client) -> anyhow:
     json.get("result").and_then(|r| r.as_u64()).ok_or_else(|| {
         anyhow::anyhow!(
             "Invalid slot in LEZ RPC response from {}: {:?}",
-            cli.lez_rpc_url,
+            redact_url(&cli.lez_rpc_url),
             json
         )
     })
@@ -713,27 +836,23 @@ pub fn derive_consensus_url(cli: &Cli, path_suffix: &str) -> String {
 /// Query standard Ethereum Beacon Node REST API (or Logos Ethereum Core verified proxy) for finalized block header.
 pub async fn fetch_eth_finalized_slot(cli: &Cli, client: &reqwest::Client) -> anyhow::Result<u64> {
     let url = derive_consensus_url(cli, "headers/finalized");
-    let resp = client
-        .get(&url)
-        .send()
-        .await
-        .map_err(|e| anyhow::anyhow!("Consensus endpoint unreachable at {}: {}", url, e))?;
+    let resp = client.get(&url).send().await.map_err(|e| {
+        anyhow::anyhow!(
+            "Consensus endpoint unreachable at {}: {}",
+            redact_url(&url),
+            e
+        )
+    })?;
 
     if !resp.status().is_success() {
         anyhow::bail!(
             "Consensus endpoint returned HTTP {} at {}",
             resp.status(),
-            url
+            redact_url(&url)
         );
     }
 
-    let body: BeaconHeaderResponse = resp.json().await.map_err(|e| {
-        anyhow::anyhow!(
-            "Failed to parse finalized beacon header from {}: {}",
-            url,
-            e
-        )
-    })?;
+    let body: BeaconHeaderResponse = read_bounded_json(resp, &url).await?;
     let slot: u64 = body
         .data
         .header
@@ -742,6 +861,180 @@ pub async fn fetch_eth_finalized_slot(cli: &Cli, client: &reqwest::Client) -> an
         .parse()
         .map_err(|e| anyhow::anyhow!("Failed to parse beacon slot string: {}", e))?;
     Ok(slot)
+}
+
+fn parse_rlp_u64_hex(s: &str, field: &str) -> anyhow::Result<u64> {
+    let clean = strip_0x(s.trim());
+    u64::from_str_radix(clean, 16)
+        .map_err(|e| anyhow::anyhow!("Invalid hex integer for {field}: {e}"))
+}
+
+fn parse_rlp_u256_hex(s: &str, field: &str) -> anyhow::Result<alloy::primitives::U256> {
+    let clean = strip_0x(s.trim());
+    alloy::primitives::U256::from_str_radix(clean, 16)
+        .map_err(|e| anyhow::anyhow!("Invalid hex U256 for {field}: {e}"))
+}
+
+/// Constructs a canonical RLP-encoded Ethereum execution block header from `eth_getBlockByHash` JSON
+/// and verifies `keccak256(rlp) == expected_block_hash`.
+pub fn encode_eth_block_header_rlp(
+    block: &serde_json::Value,
+    expected_block_hash: &[u8; 32],
+) -> anyhow::Result<Vec<u8>> {
+    use alloy_rlp::Encodable;
+
+    let req_str = |k: &str| -> anyhow::Result<&str> {
+        block
+            .get(k)
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow::anyhow!("eth_getBlockByHash response missing '{k}'"))
+    };
+
+    let parent_hash = hex_to_32(req_str("parentHash")?)?;
+    let sha3_uncles = hex_to_32(req_str("sha3Uncles")?)?;
+    let miner = hex_to_20(req_str("miner")?)?;
+    let state_root = hex_to_32(req_str("stateRoot")?)?;
+    let tx_root = hex_to_32(req_str("transactionsRoot")?)?;
+    let receipts_root = hex_to_32(req_str("receiptsRoot")?)?;
+    let logs_bloom = hex::decode(strip_0x(req_str("logsBloom")?.trim()))
+        .map_err(|e| anyhow::anyhow!("Invalid logsBloom hex: {e}"))?;
+    let difficulty = parse_rlp_u256_hex(req_str("difficulty")?, "difficulty")?;
+    let number = parse_rlp_u64_hex(req_str("number")?, "number")?;
+    let gas_limit = parse_rlp_u64_hex(req_str("gasLimit")?, "gasLimit")?;
+    let gas_used = parse_rlp_u64_hex(req_str("gasUsed")?, "gasUsed")?;
+    let timestamp = parse_rlp_u64_hex(req_str("timestamp")?, "timestamp")?;
+    let extra_data = hex::decode(strip_0x(req_str("extraData")?.trim()))
+        .map_err(|e| anyhow::anyhow!("Invalid extraData hex: {e}"))?;
+    let mix_hash = hex_to_32(req_str("mixHash")?)?;
+    let nonce_bytes = hex::decode(strip_0x(req_str("nonce")?.trim()))
+        .map_err(|e| anyhow::anyhow!("Invalid nonce hex: {e}"))?;
+    if nonce_bytes.len() != 8 {
+        anyhow::bail!(
+            "Execution block nonce must be 8 bytes, got {}",
+            nonce_bytes.len()
+        );
+    }
+
+    let mut payload = Vec::with_capacity(512);
+    parent_hash.as_slice().encode(&mut payload);
+    sha3_uncles.as_slice().encode(&mut payload);
+    miner.as_slice().encode(&mut payload);
+    state_root.as_slice().encode(&mut payload);
+    tx_root.as_slice().encode(&mut payload);
+    receipts_root.as_slice().encode(&mut payload);
+    logs_bloom.as_slice().encode(&mut payload);
+    difficulty.encode(&mut payload);
+    number.encode(&mut payload);
+    gas_limit.encode(&mut payload);
+    gas_used.encode(&mut payload);
+    timestamp.encode(&mut payload);
+    extra_data.as_slice().encode(&mut payload);
+    mix_hash.as_slice().encode(&mut payload);
+    nonce_bytes.as_slice().encode(&mut payload);
+
+    if let Some(base_fee) = block.get("baseFeePerGas").and_then(|v| v.as_str()) {
+        parse_rlp_u256_hex(base_fee, "baseFeePerGas")?.encode(&mut payload);
+    }
+    if let Some(wd_root) = block.get("withdrawalsRoot").and_then(|v| v.as_str()) {
+        hex_to_32(wd_root)?.as_slice().encode(&mut payload);
+    }
+    if let Some(blob_used) = block.get("blobGasUsed").and_then(|v| v.as_str()) {
+        parse_rlp_u64_hex(blob_used, "blobGasUsed")?.encode(&mut payload);
+    }
+    if let Some(excess_blob) = block.get("excessBlobGas").and_then(|v| v.as_str()) {
+        parse_rlp_u64_hex(excess_blob, "excessBlobGas")?.encode(&mut payload);
+    }
+    if let Some(parent_beacon) = block.get("parentBeaconBlockRoot").and_then(|v| v.as_str()) {
+        hex_to_32(parent_beacon)?.as_slice().encode(&mut payload);
+    }
+    if let Some(requests_hash) = block.get("requestsHash").and_then(|v| v.as_str()) {
+        hex_to_32(requests_hash)?.as_slice().encode(&mut payload);
+    }
+
+    let mut out = Vec::with_capacity(payload.len() + 4);
+    alloy_rlp::Header {
+        list: true,
+        payload_length: payload.len(),
+    }
+    .encode(&mut out);
+    out.extend_from_slice(&payload);
+
+    let computed = alloy::primitives::keccak256(&out);
+    if computed.0 != *expected_block_hash {
+        anyhow::bail!(
+            "Constructed execution header RLP hash 0x{} != expected Gloas block_hash 0x{}",
+            hex::encode(computed.0),
+            hex::encode(expected_block_hash)
+        );
+    }
+    Ok(out)
+}
+
+async fn fetch_gloas_execution_header_rlp(
+    client: &reqwest::Client,
+    execution_rpc: &str,
+    expected_block_hash: &[u8; 32],
+) -> anyhow::Result<Vec<u8>> {
+    let hash_hex = format!("0x{}", hex::encode(expected_block_hash));
+    // 1. Prefer raw header bytes via debug_getRawHeader if supported by execution client.
+    let raw_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "method": "debug_getRawHeader",
+        "params": [&hash_hex],
+        "id": 20
+    });
+    if let Ok(resp) = client.post(execution_rpc).json(&raw_req).send().await {
+        if resp.status().is_success() {
+            if let Ok(json) = read_bounded_json::<serde_json::Value>(resp, execution_rpc).await {
+                if let Some(raw_hex) = json.get("result").and_then(|v| v.as_str()) {
+                    if let Ok(raw) = hex::decode(strip_0x(raw_hex.trim())) {
+                        if alloy::primitives::keccak256(&raw).0 == *expected_block_hash {
+                            return Ok(raw);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Standard JSON-RPC fallback via eth_getBlockByHash (hash-verified against beacon root).
+    let block_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "method": "eth_getBlockByHash",
+        "params": [&hash_hex, false],
+        "id": 21
+    });
+    let resp = client
+        .post(execution_rpc)
+        .json(&block_req)
+        .send()
+        .await
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "Failed querying Gloas execution block header from {}: {}",
+                redact_url(execution_rpc),
+                e
+            )
+        })?;
+    if !resp.status().is_success() {
+        anyhow::bail!(
+            "Execution RPC {} returned HTTP {} on eth_getBlockByHash",
+            redact_url(execution_rpc),
+            resp.status()
+        );
+    }
+    let json: serde_json::Value = read_bounded_json(resp, execution_rpc).await?;
+    if let Some(err) = json.get("error").filter(|v| !v.is_null()) {
+        anyhow::bail!("Execution RPC error on eth_getBlockByHash: {}", err);
+    }
+    let block = json.get("result").filter(|v| !v.is_null()).ok_or_else(|| {
+        anyhow::anyhow!(
+            "Execution block {} not found at {}",
+            hash_hex,
+            redact_url(execution_rpc)
+        )
+    })?;
+    encode_eth_block_header_rlp(block, expected_block_hash)
 }
 
 /// Fetch real LightClientUpdate from Ethereum Beacon API or Logos Ethereum Core proxy.
@@ -758,7 +1051,7 @@ pub async fn fetch_light_client_update(
     let from_period = mosoo_core::types::compute_sync_committee_period(from_slot);
     let to_period = mosoo_core::types::compute_sync_committee_period(to_slot);
 
-    if to_period > from_period {
+    let mut update = if to_period > from_period {
         let count = to_period
             .saturating_sub(from_period)
             .saturating_add(1)
@@ -777,44 +1070,59 @@ pub async fn fetch_light_client_update(
             ),
         );
         match fetch_updates_from_url(client, &url, from_slot).await {
-            Ok(update) => return Ok(update),
+            Ok(upd) => upd,
             Err(e) => {
                 anyhow::bail!(
                     "Sync committee period transition required from period {} to {}, but query to {} failed: {}. Refusing to fall back to finality_update without next_sync_committee.",
                     from_period,
                     to_period,
-                    url,
+                    redact_url(&url),
                     e
                 );
             }
         }
+    } else {
+        let url = derive_consensus_url(cli, "light_client/finality_update");
+        let resp = client.get(&url).send().await.map_err(|e| {
+            anyhow::anyhow!(
+                "Consensus light client update endpoint unreachable at {}: {}",
+                redact_url(&url),
+                e
+            )
+        })?;
+
+        if !resp.status().is_success() {
+            anyhow::bail!(
+                "Consensus light client update endpoint returned HTTP {} at {}",
+                resp.status(),
+                redact_url(&url)
+            );
+        }
+
+        let body: FinalityUpdateResponse = read_bounded_json(resp, &url).await?;
+        parse_beacon_update(body)?
+    };
+
+    if update.execution_rlp.is_none()
+        && mosoo_core::crypto::execution_proof_gindex(
+            cli.eth_chain_id,
+            update.finalized_header.slot,
+        ) == mosoo_core::crypto::EXECUTION_BLOCK_HASH_GINDEX_GLOAS
+    {
+        if let Some(ref exec_hdr) = update.execution_payload_header {
+            if exec_hdr.block_hash != [0u8; 32] {
+                let rlp = fetch_gloas_execution_header_rlp(
+                    client,
+                    &cli.eth_execution_rpc,
+                    &exec_hdr.block_hash,
+                )
+                .await?;
+                update.execution_rlp = Some(rlp);
+            }
+        }
     }
 
-    let url = derive_consensus_url(cli, "light_client/finality_update");
-    let resp = client.get(&url).send().await.map_err(|e| {
-        anyhow::anyhow!(
-            "Consensus light client update endpoint unreachable at {}: {}",
-            url,
-            e
-        )
-    })?;
-
-    if !resp.status().is_success() {
-        anyhow::bail!(
-            "Consensus light client update endpoint returned HTTP {} at {}",
-            resp.status(),
-            url
-        );
-    }
-
-    let body: FinalityUpdateResponse = resp.json().await.map_err(|e| {
-        anyhow::anyhow!(
-            "Failed to parse light client finality update from {}: {}",
-            url,
-            e
-        )
-    })?;
-    parse_beacon_update(body)
+    Ok(update)
 }
 
 async fn fetch_updates_from_url(
@@ -825,7 +1133,7 @@ async fn fetch_updates_from_url(
     let resp = client.get(url).send().await.map_err(|e| {
         anyhow::anyhow!(
             "Light client updates endpoint unreachable at {}: {}",
-            url,
+            redact_url(url),
             e
         )
     })?;
@@ -834,19 +1142,25 @@ async fn fetch_updates_from_url(
         anyhow::bail!(
             "Light client updates endpoint returned HTTP {} at {}",
             resp.status(),
-            url
+            redact_url(url)
         );
     }
 
-    let raw_text = resp.text().await.map_err(|e| {
+    let raw_bytes = read_bounded_bytes(resp, url).await?;
+    let raw_text = std::str::from_utf8(&raw_bytes).map_err(|e| {
         anyhow::anyhow!(
-            "Failed to read light client updates body from {}: {}",
-            url,
+            "Light client updates body from {} is not valid UTF-8: {}",
+            redact_url(url),
             e
         )
     })?;
-    parse_updates_json_for_slot(&raw_text, min_slot)
-        .map_err(|e| anyhow::anyhow!("Failed to parse light client updates from {}: {}", url, e))
+    parse_updates_json_for_slot(raw_text, min_slot).map_err(|e| {
+        anyhow::anyhow!(
+            "Failed to parse light client updates from {}: {}",
+            redact_url(url),
+            e
+        )
+    })
 }
 
 fn parse_update_items_for_slot(
@@ -856,7 +1170,6 @@ fn parse_update_items_for_slot(
     if items.is_empty() {
         anyhow::bail!("Empty updates array returned by beacon node");
     }
-    let mut first_valid: Option<LightClientUpdate> = None;
     for item in items {
         let data = match item {
             UpdateItemWrapper::Versioned { data, .. } => data,
@@ -866,11 +1179,11 @@ fn parse_update_items_for_slot(
         if parsed.finalized_header.slot > min_slot {
             return Ok(parsed);
         }
-        if first_valid.is_none() {
-            first_valid = Some(parsed);
-        }
     }
-    first_valid.ok_or_else(|| anyhow::anyhow!("Empty updates array returned by beacon node"))
+    anyhow::bail!(
+        "No light-client update available advancing beyond finalized slot {}",
+        min_slot
+    )
 }
 
 /// Parse Beacon API `/eth/v1/beacon/light_client/updates` JSON accepting both bare JSON arrays
@@ -1168,7 +1481,7 @@ pub async fn submit_begin(
         .map_err(|e| {
             anyhow::anyhow!(
                 "Failed to send begin_update to LEZ sequencer at {}: {}",
-                cli.lez_rpc_url,
+                redact_url(&cli.lez_rpc_url),
                 e
             )
         })?;
@@ -1180,10 +1493,7 @@ pub async fn submit_begin(
         );
     }
 
-    let resp_json: serde_json::Value = resp
-        .json()
-        .await
-        .map_err(|e| anyhow::anyhow!("Failed to parse begin_update response: {}", e))?;
+    let resp_json: serde_json::Value = read_bounded_json(resp, &cli.lez_rpc_url).await?;
 
     if let Some(err) = resp_json.get("error").filter(|v| !v.is_null()) {
         let err_str = err.to_string();
@@ -1258,7 +1568,7 @@ pub async fn submit_miller(
         .map_err(|e| {
             anyhow::anyhow!(
                 "Failed to send miller_update to LEZ sequencer at {}: {}",
-                cli.lez_rpc_url,
+                redact_url(&cli.lez_rpc_url),
                 e
             )
         })?;
@@ -1270,10 +1580,7 @@ pub async fn submit_miller(
         );
     }
 
-    let resp_json: serde_json::Value = resp
-        .json()
-        .await
-        .map_err(|e| anyhow::anyhow!("Failed to parse miller_update response: {}", e))?;
+    let resp_json: serde_json::Value = read_bounded_json(resp, &cli.lez_rpc_url).await?;
 
     if let Some(err) = resp_json.get("error").filter(|v| !v.is_null()) {
         anyhow::bail!("LEZ RPC execution error on miller_update: {}", err);
@@ -1342,7 +1649,7 @@ pub async fn submit_finish(
         .map_err(|e| {
             anyhow::anyhow!(
                 "Failed to send finish_update to LEZ sequencer at {}: {}",
-                cli.lez_rpc_url,
+                redact_url(&cli.lez_rpc_url),
                 e
             )
         })?;
@@ -1354,10 +1661,7 @@ pub async fn submit_finish(
         );
     }
 
-    let resp_json: serde_json::Value = resp
-        .json()
-        .await
-        .map_err(|e| anyhow::anyhow!("Failed to parse finish_update response: {}", e))?;
+    let resp_json: serde_json::Value = read_bounded_json(resp, &cli.lez_rpc_url).await?;
 
     if let Some(err) = resp_json.get("error").filter(|v| !v.is_null()) {
         anyhow::bail!("LEZ RPC execution error on finish_update: {}", err);

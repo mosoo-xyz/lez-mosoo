@@ -502,19 +502,55 @@ pub(crate) fn run_benchmarks() -> anyhow::Result<()> {
         }
     });
 
-    let _ = std::fs::create_dir_all("target");
-    let _ = std::fs::write(
+    std::fs::create_dir_all("target")?;
+    std::fs::write(
         "target/benchmark_results.json",
         serde_json::to_string_pretty(&artifact_json)?,
-    );
-    let _ = std::fs::create_dir_all("benchmarks");
-    let _ = std::fs::write(
+    )?;
+    std::fs::create_dir_all("benchmarks")?;
+    std::fs::write(
         "benchmarks/raw_crypto_benchmarks.json",
         serde_json::to_string_pretty(&artifact_json)?,
-    );
+    )?;
     println!("  \x1b[32m[ok] Machine-readable benchmark artifact emitted to benchmarks/raw_crypto_benchmarks.json\x1b[0m\n");
 
     Ok(())
+}
+
+pub(crate) const MAX_HTTP_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
+pub(crate) fn build_blocking_http_client(
+    timeout_secs: u64,
+) -> anyhow::Result<reqwest::blocking::Client> {
+    reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(timeout_secs))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| anyhow::anyhow!("Failed to build HTTP client: {e}"))
+}
+
+pub(crate) fn read_json_bounded(
+    resp: reqwest::blocking::Response,
+    context: &str,
+) -> anyhow::Result<serde_json::Value> {
+    use std::io::Read;
+    if let Some(len) = resp.content_length() {
+        if len > MAX_HTTP_RESPONSE_BYTES as u64 {
+            anyhow::bail!(
+                "{context}: HTTP response Content-Length ({len} bytes) exceeds {MAX_HTTP_RESPONSE_BYTES} byte cap"
+            );
+        }
+    }
+    let mut limited = resp.take((MAX_HTTP_RESPONSE_BYTES + 1) as u64);
+    let mut buf = Vec::new();
+    limited
+        .read_to_end(&mut buf)
+        .map_err(|e| anyhow::anyhow!("{context}: failed reading response body: {e}"))?;
+    if buf.len() > MAX_HTTP_RESPONSE_BYTES {
+        anyhow::bail!("{context}: HTTP response body exceeds {MAX_HTTP_RESPONSE_BYTES} byte cap");
+    }
+    serde_json::from_slice(&buf)
+        .map_err(|e| anyhow::anyhow!("{context}: failed parsing JSON response: {e}"))
 }
 
 pub(crate) fn run_info() -> anyhow::Result<()> {
@@ -526,8 +562,8 @@ pub(crate) fn run_info() -> anyhow::Result<()> {
     println!("- Supported Chains:  Ethereum Mainnet (1), Sepolia (11155111), Hoodi (560048), Holesky (17000)");
     println!("- Fork Schedules:    Altair, Bellatrix, Capella, Deneb, Electra, Fulu, Gloas");
     println!("- Licensing:         MIT / Apache-2.0 dual license");
-    println!("- Test Evidence:     Verified locally via `cargo test --workspace` (see docs/TESTING.md for per-crate breakdown + 24 Foundry Solidity tests in contracts/test/MosooLocker.t.sol)");
-    println!("- Current Status:    Working Offline Prototype (LEZ v0.4 public testnet unreleased; Sepolia v3 MosooLocker live, hardened & 2-of-2 commissioned)\n");
+    println!("- Test Evidence:     Verified locally via `cargo test --workspace` (see docs/TESTING.md for per-crate breakdown + 46 Foundry Solidity tests across MosooLocker & MosooZkBurnVerifier)");
+    println!("- Current Status:    Working Offline Prototype (LEZ v0.4 public testnet unreleased; Sepolia v4 MosooLocker live at 0xF94e...14Cd, v5 hardened contracts verified)\n");
     Ok(())
 }
 

@@ -800,3 +800,49 @@ fn test_daemon_empty_proxy_fallback_strip_0x_and_multi_period_selection() {
     let parsed_all = parse_updates_json_for_slot(&raw, 0).expect("min_slot=0 selects first update");
     assert!(parsed_all.finalized_header.slot > 0);
 }
+
+#[test]
+fn test_daemon_cli_debug_redacts_secrets_and_stale_updates_fail() {
+    let secret_hex = "0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
+    let cli = Cli {
+        eth_consensus_rpc: "https://user:pass@beacon.example.com/v1/SECRET_KEY?api_key=xyz"
+            .to_string(),
+        eth_execution_rpc: "https://eth-sepolia.g.alchemy.com/v2/SUPER_SECRET_TOKEN".to_string(),
+        eth_chain_id: 11_155_111,
+        lez_rpc_url: "http://127.0.0.1:8545".to_string(),
+        lez_private_key: Some(secret_hex.to_string()),
+        logos_ethereum_core_rpc: None,
+        poll_interval_secs: 60,
+        log_format: "json".to_string(),
+        log_level: "info".to_string(),
+        health_port: None,
+    };
+
+    let dbg = format!("{cli:?}");
+    assert!(!dbg.contains(secret_hex), "Debug leaked LEZ_PRIVATE_KEY");
+    assert!(dbg.contains("[REDACTED]"));
+    assert!(!dbg.contains("SECRET_KEY"));
+    assert!(!dbg.contains("SUPER_SECRET_TOKEN"));
+    assert!(!dbg.contains("user:pass"));
+    assert!(!dbg.contains("api_key"));
+    assert!(dbg.contains("https://beacon.example.com/<redacted>"));
+    assert!(dbg.contains("http://127.0.0.1:8545"));
+
+    // Metrics endpoint includes Prometheus HELP/TYPE headers
+    let state = DaemonHealthState::default();
+    let (status, body) = state.render_http_response("/metrics");
+    assert_eq!(status, "200 OK");
+    assert!(body.contains("# TYPE mosoo_daemon_ready gauge"));
+    assert!(body.contains("# HELP mosoo_daemon_polls_total"));
+
+    // Updates not strictly advancing past min_slot must error cleanly instead of returning stale updates.
+    let vectors = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../vectors");
+    let raw = std::fs::read_to_string(vectors.join("sepolia/period_updates.json")).unwrap();
+    let first = parse_updates_json_for_slot(&raw, 0).unwrap();
+    let err =
+        parse_updates_json_for_slot(&raw, first.finalized_header.slot.saturating_add(1_000_000))
+            .expect_err("stale update list must fail instead of falling back to first_valid");
+    assert!(err
+        .to_string()
+        .contains("No light-client update available advancing beyond"));
+}
