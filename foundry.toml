@@ -14,3 +14,8 @@ cbor_metadata = false
 [fuzz]
 runs = 256
 max_test_rejects = 65536
+
+[invariant]
+runs = 64
+depth = 24
+fail_on_revert = false

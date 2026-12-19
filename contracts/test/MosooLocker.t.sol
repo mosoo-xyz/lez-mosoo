@@ -7,6 +7,8 @@ interface Vm {
     function warp(uint256 newTimestamp) external;
     function deal(address who, uint256 newBalance) external;
     function prank(address msgSender) external;
+    function assume(bool condition) external pure;
+    function chainId(uint256 newChainId) external;
 }
 
 abstract contract Test {
@@ -54,7 +56,7 @@ contract MockERC20 {
         return true;
     }
 
-    function transferFrom(address from, address to, uint256 amount) external returns (bool) {
+    function transferFrom(address from, address to, uint256 amount) external virtual returns (bool) {
         require(balanceOf[from] >= amount, "insufficient");
         require(allowance[from][msg.sender] >= amount, "allowance");
         allowance[from][msg.sender] -= amount;
@@ -106,6 +108,7 @@ contract MosooLockerTest is Test {
         vm.prank(user);
         locker.depositETH{value: 50 ether}(bytes32(uint256(0xAA)));
 
+        bytes32 sourceInstance = bytes32(uint256(0x7777));
         bytes32 lezOwner = bytes32(uint256(0xAA));
         address payable recipient = payable(user);
         uint256 amount = 15 ether; // >= 10 ETH threshold
@@ -113,13 +116,14 @@ contract MosooLockerTest is Test {
         uint64 lezSlot = 500;
 
         bytes32 burnId = keccak256(
-            abi.encodePacked("mosoo_burn_v1", block.chainid, lezOwner, recipient, amount, burnNonce, lezSlot)
+            abi.encodePacked("mosoo_burn_v2", block.chainid, sourceInstance, lezOwner, recipient, amount, burnNonce, lezSlot)
         );
 
         bytes32 structHash = keccak256(
             abi.encode(
-                locker.BURN_ETH_TYPEHASH(),
+                locker.BURN_ETH_V2_TYPEHASH(),
                 burnId,
+                sourceInstance,
                 recipient,
                 amount,
                 lezOwner,
@@ -131,9 +135,8 @@ contract MosooLockerTest is Test {
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(attesterPk, digest);
         bytes memory sig = abi.encodePacked(r, s, v);
 
-        // First attempt queues the withdrawal (requires enabling legacy routes for migration test)
-        locker.setLegacyRoutesEnabled(true);
-        locker.unlockETH(burnId, amount, recipient, lezOwner, burnNonce, lezSlot, sig);
+        // First attempt queues the withdrawal
+        locker.unlockETHWithInstance(burnId, sourceInstance, amount, recipient, lezOwner, burnNonce, lezSlot, sig);
         assertTrue(locker.queuedWithdrawalUnlockTime(burnId) > 0, "must be queued");
 
         // Guardian vetoes during 24h timelock
@@ -145,7 +148,7 @@ contract MosooLockerTest is Test {
         vm.warp(block.timestamp + 2 days);
 
         // Re-attempting unlock MUST revert with BurnCancelled, NOT re-queue!
-        try locker.unlockETH(burnId, amount, recipient, lezOwner, burnNonce, lezSlot, sig) {
+        try locker.unlockETHWithInstance(burnId, sourceInstance, amount, recipient, lezOwner, burnNonce, lezSlot, sig) {
             revert("Expected revert with BurnCancelled");
         } catch {
             // Success: cancellation is permanent veto
@@ -181,9 +184,6 @@ contract MosooLockerTest is Test {
         address attester2 = vm.addr(attester2Pk);
         address attester3 = vm.addr(attester3Pk);
 
-        // Pre-commission legacy migration route enabled prior to 2-of-3 graduation
-        locker.setLegacyRoutesEnabled(true);
-
         locker.proposeAddAttester(attester2);
         vm.warp(locker.addAttesterTimelockUnlock());
         locker.executeAddAttester();
@@ -202,6 +202,7 @@ contract MosooLockerTest is Test {
         vm.prank(user);
         locker.depositETH{value: 10 ether}(bytes32(uint256(0xAA)));
 
+        bytes32 sourceInstance = bytes32(uint256(0x7777));
         bytes32 lezOwner = bytes32(uint256(0xAA));
         address payable recipient = payable(user);
         uint256 amount = 2 ether;
@@ -209,12 +210,13 @@ contract MosooLockerTest is Test {
         uint64 lezSlot = 600;
 
         bytes32 burnId = keccak256(
-            abi.encodePacked("mosoo_burn_v1", block.chainid, lezOwner, recipient, amount, burnNonce, lezSlot)
+            abi.encodePacked("mosoo_burn_v2", block.chainid, sourceInstance, lezOwner, recipient, amount, burnNonce, lezSlot)
         );
         bytes32 structHash = keccak256(
             abi.encode(
-                locker.BURN_ETH_TYPEHASH(),
+                locker.BURN_ETH_V2_TYPEHASH(),
                 burnId,
+                sourceInstance,
                 recipient,
                 amount,
                 lezOwner,
@@ -229,7 +231,7 @@ contract MosooLockerTest is Test {
         (uint8 v1, bytes32 r1, bytes32 s1) = vm.sign(attesterPk, digest);
         subQuorumSigs[0] = abi.encodePacked(r1, s1, v1);
 
-        try locker.unlockETHWithQuorum(burnId, recipient, amount, lezOwner, burnNonce, lezSlot, subQuorumSigs) {
+        try locker.unlockETHWithInstanceAndQuorum(burnId, sourceInstance, amount, recipient, lezOwner, burnNonce, lezSlot, subQuorumSigs) {
             revert("Expected revert on sub-threshold quorum");
         } catch {
             // Success
@@ -251,12 +253,12 @@ contract MosooLockerTest is Test {
         validQuorumSigs[0] = abi.encodePacked(ra, sa, va);
         validQuorumSigs[1] = abi.encodePacked(rb, sb, vb);
 
-        locker.unlockETHWithQuorum(burnId, recipient, amount, lezOwner, burnNonce, lezSlot, validQuorumSigs);
+        locker.unlockETHWithInstanceAndQuorum(burnId, sourceInstance, amount, recipient, lezOwner, burnNonce, lezSlot, validQuorumSigs);
         assertTrue(locker.executedBurns(burnId), "burnId must be marked executed");
         assertEq(locker.totalUnlockedETH(), amount, "unlocked ETH mismatch");
     }
 
-    function test_direct_set_guardian_deprecated() public {
+    function test_direct_set_guardian_deprecated() public view {
         try locker.setGuardian(address(0x1234)) {
             revert("Expected revert with DirectGovernanceDeprecated");
         } catch {
@@ -264,7 +266,7 @@ contract MosooLockerTest is Test {
         }
     }
 
-    function test_direct_governance_setters_deprecated() public {
+    function test_direct_governance_setters_deprecated() public view {
         try locker.setDailyWithdrawalLimitETH(1 ether) {
             revert("Expected revert with DirectGovernanceDeprecated");
         } catch {
@@ -312,7 +314,6 @@ contract MosooLockerTest is Test {
     }
 
     function test_removed_attester_single_signature_rejected() public {
-        locker.setLegacyRoutesEnabled(true);
         uint256 attester2Pk = 0xB22CE;
         address attester2 = vm.addr(attester2Pk);
 
@@ -332,6 +333,7 @@ contract MosooLockerTest is Test {
         vm.prank(user);
         locker.depositETH{value: 10 ether}(bytes32(uint256(0xAA)));
 
+        bytes32 sourceInstance = bytes32(uint256(0x7777));
         bytes32 lezOwner = bytes32(uint256(0xAA));
         address payable recipient = payable(user);
         uint256 amount = 1 ether;
@@ -339,12 +341,13 @@ contract MosooLockerTest is Test {
         uint64 lezSlot = 700;
 
         bytes32 burnId = keccak256(
-            abi.encodePacked("mosoo_burn_v1", block.chainid, lezOwner, recipient, amount, burnNonce, lezSlot)
+            abi.encodePacked("mosoo_burn_v2", block.chainid, sourceInstance, lezOwner, recipient, amount, burnNonce, lezSlot)
         );
         bytes32 structHash = keccak256(
             abi.encode(
-                locker.BURN_ETH_TYPEHASH(),
+                locker.BURN_ETH_V2_TYPEHASH(),
                 burnId,
+                sourceInstance,
                 recipient,
                 amount,
                 lezOwner,
@@ -358,7 +361,7 @@ contract MosooLockerTest is Test {
         (uint8 vOld, bytes32 rOld, bytes32 sOld) = vm.sign(attesterPk, digest);
         bytes memory sigOld = abi.encodePacked(rOld, sOld, vOld);
 
-        try locker.unlockETH(burnId, amount, recipient, lezOwner, burnNonce, lezSlot, sigOld) {
+        try locker.unlockETHWithInstance(burnId, sourceInstance, amount, recipient, lezOwner, burnNonce, lezSlot, sigOld) {
             revert("Expected revert on removed authority signature");
         } catch {
             // Success: old authority signature strictly rejected
@@ -367,19 +370,15 @@ contract MosooLockerTest is Test {
         // Active authority (attester2) signs
         (uint8 vNew, bytes32 rNew, bytes32 sNew) = vm.sign(attester2Pk, digest);
         bytes memory sigNew = abi.encodePacked(rNew, sNew, vNew);
-        locker.unlockETH(burnId, amount, recipient, lezOwner, burnNonce, lezSlot, sigNew);
+        locker.unlockETHWithInstance(burnId, sourceInstance, amount, recipient, lezOwner, burnNonce, lezSlot, sigNew);
         assertTrue(locker.executedBurns(burnId), "burnId must be executed with active authority");
     }
 
     function test_authority_rotation_updates_committee_count_and_preserves_quorum() public {
-        locker.setLegacyRoutesEnabled(true);
         uint256 attester2Pk = 0xB22CE;
         uint256 attester3Pk = 0xC33CE;
         address attester2 = vm.addr(attester2Pk);
         address attester3 = vm.addr(attester3Pk);
-
-        // Pre-commission legacy migration route enabled prior to 2-of-3 graduation
-        locker.setLegacyRoutesEnabled(true);
 
         locker.proposeAddAttester(attester2);
         vm.warp(locker.addAttesterTimelockUnlock());
@@ -432,6 +431,7 @@ contract MosooLockerTest is Test {
         vm.prank(user);
         locker.depositETH{value: 10 ether}(bytes32(uint256(0xAA)));
 
+        bytes32 sourceInstance = bytes32(uint256(0x7777));
         bytes32 lezOwner = bytes32(uint256(0xAA));
         address payable recipient = payable(user);
         uint256 amount = 1 ether;
@@ -439,12 +439,13 @@ contract MosooLockerTest is Test {
         uint64 lezSlot = 800;
 
         bytes32 burnId = keccak256(
-            abi.encodePacked("mosoo_burn_v1", block.chainid, lezOwner, recipient, amount, burnNonce, lezSlot)
+            abi.encodePacked("mosoo_burn_v2", block.chainid, sourceInstance, lezOwner, recipient, amount, burnNonce, lezSlot)
         );
         bytes32 structHash = keccak256(
             abi.encode(
-                locker.BURN_ETH_TYPEHASH(),
+                locker.BURN_ETH_V2_TYPEHASH(),
                 burnId,
+                sourceInstance,
                 recipient,
                 amount,
                 lezOwner,
@@ -469,12 +470,11 @@ contract MosooLockerTest is Test {
         sigs[0] = abi.encodePacked(ra, sa, va);
         sigs[1] = abi.encodePacked(rb, sb, vb);
 
-        locker.unlockETHWithQuorum(burnId, recipient, amount, lezOwner, burnNonce, lezSlot, sigs);
+        locker.unlockETHWithInstanceAndQuorum(burnId, sourceInstance, amount, recipient, lezOwner, burnNonce, lezSlot, sigs);
         assertTrue(locker.executedBurns(burnId), "burnId must execute under adjusted quorum");
     }
 
     function test_rolling_limit_dos_cleanup_pruning() public {
-        locker.setLegacyRoutesEnabled(true);
         vm.prank(user);
         locker.depositETH{value: 50 ether}(bytes32(uint256(0xAA)));
 
@@ -483,17 +483,19 @@ contract MosooLockerTest is Test {
         locker.executeDailyWithdrawalLimitETH();
 
         // Perform 40 small withdrawals of 0.2 ETH (total 8 ETH)
+        bytes32 sourceInstance = bytes32(uint256(0x7777));
         bytes32 lezOwner = bytes32(uint256(0xAA));
         address payable recipient = payable(user);
 
         for (uint64 i = 1; i <= 40; i++) {
             bytes32 burnId = keccak256(
-                abi.encodePacked("mosoo_burn_v1", block.chainid, lezOwner, recipient, uint256(0.2 ether), i, uint64(1000 + i))
+                abi.encodePacked("mosoo_burn_v2", block.chainid, sourceInstance, lezOwner, recipient, uint256(0.2 ether), i, uint64(1000 + i))
             );
             bytes32 structHash = keccak256(
                 abi.encode(
-                    locker.BURN_ETH_TYPEHASH(),
+                    locker.BURN_ETH_V2_TYPEHASH(),
                     burnId,
+                    sourceInstance,
                     recipient,
                     uint256(0.2 ether),
                     lezOwner,
@@ -503,7 +505,7 @@ contract MosooLockerTest is Test {
             );
             bytes32 digest = keccak256(abi.encodePacked("\x19\x01", locker.DOMAIN_SEPARATOR(), structHash));
             (uint8 v, bytes32 r, bytes32 s) = vm.sign(attesterPk, digest);
-            locker.unlockETH(burnId, 0.2 ether, recipient, lezOwner, i, 1000 + i, abi.encodePacked(r, s, v));
+            locker.unlockETHWithInstance(burnId, sourceInstance, 0.2 ether, recipient, lezOwner, i, 1000 + i, abi.encodePacked(r, s, v));
         }
 
         assertEq(locker.dailyWithdrawnETH(), 8 ether, "daily withdrawn should be 8 ETH");
@@ -516,12 +518,13 @@ contract MosooLockerTest is Test {
         uint64 largeSlot = 50000;
         uint256 largeAmount = 9 ether;
         bytes32 largeBurnId = keccak256(
-            abi.encodePacked("mosoo_burn_v1", block.chainid, lezOwner, recipient, largeAmount, largeNonce, largeSlot)
+            abi.encodePacked("mosoo_burn_v2", block.chainid, sourceInstance, lezOwner, recipient, largeAmount, largeNonce, largeSlot)
         );
         bytes32 largeStructHash = keccak256(
             abi.encode(
-                locker.BURN_ETH_TYPEHASH(),
+                locker.BURN_ETH_V2_TYPEHASH(),
                 largeBurnId,
+                sourceInstance,
                 recipient,
                 largeAmount,
                 lezOwner,
@@ -532,7 +535,7 @@ contract MosooLockerTest is Test {
         bytes32 largeDigest = keccak256(abi.encodePacked("\x19\x01", locker.DOMAIN_SEPARATOR(), largeStructHash));
         (uint8 vl, bytes32 rl, bytes32 sl) = vm.sign(attesterPk, largeDigest);
 
-        locker.unlockETH(largeBurnId, largeAmount, recipient, lezOwner, largeNonce, largeSlot, abi.encodePacked(rl, sl, vl));
+        locker.unlockETHWithInstance(largeBurnId, sourceInstance, largeAmount, recipient, lezOwner, largeNonce, largeSlot, abi.encodePacked(rl, sl, vl));
         assertTrue(locker.executedBurns(largeBurnId), "large withdrawal must succeed after complete pruning");
         assertEq(locker.dailyWithdrawnETH(), 9 ether, "daily withdrawn should only reflect the new 9 ETH");
 
@@ -542,7 +545,6 @@ contract MosooLockerTest is Test {
     }
 
     function test_permissionless_prune_bounded_batches() public {
-        locker.setLegacyRoutesEnabled(true);
         vm.prank(user);
         locker.depositETH{value: 20 ether}(bytes32(uint256(0xAA)));
 
@@ -550,18 +552,20 @@ contract MosooLockerTest is Test {
         vm.warp(locker.dailyLimitETHTimelockUnlock());
         locker.executeDailyWithdrawalLimitETH();
 
+        bytes32 sourceInstance = bytes32(uint256(0x7777));
         bytes32 lezOwner = bytes32(uint256(0xAA));
         address payable recipient = payable(user);
 
         // Perform 25 small withdrawals
         for (uint64 i = 1; i <= 25; i++) {
             bytes32 burnId = keccak256(
-                abi.encodePacked("mosoo_burn_v1", block.chainid, lezOwner, recipient, uint256(0.1 ether), i, uint64(5000 + i))
+                abi.encodePacked("mosoo_burn_v2", block.chainid, sourceInstance, lezOwner, recipient, uint256(0.1 ether), i, uint64(5000 + i))
             );
             bytes32 structHash = keccak256(
                 abi.encode(
-                    locker.BURN_ETH_TYPEHASH(),
+                    locker.BURN_ETH_V2_TYPEHASH(),
                     burnId,
+                    sourceInstance,
                     recipient,
                     uint256(0.1 ether),
                     lezOwner,
@@ -571,7 +575,7 @@ contract MosooLockerTest is Test {
             );
             bytes32 digest = keccak256(abi.encodePacked("\x19\x01", locker.DOMAIN_SEPARATOR(), structHash));
             (uint8 v, bytes32 r, bytes32 s) = vm.sign(attesterPk, digest);
-            locker.unlockETH(burnId, 0.1 ether, recipient, lezOwner, i, 5000 + i, abi.encodePacked(r, s, v));
+            locker.unlockETHWithInstance(burnId, sourceInstance, 0.1 ether, recipient, lezOwner, i, 5000 + i, abi.encodePacked(r, s, v));
         }
 
         assertEq(locker.dailyWithdrawnETH(), 2.5 ether, "daily withdrawn should be 2.5 ETH");
@@ -657,9 +661,6 @@ contract MosooLockerTest is Test {
         address attester2 = vm.addr(attester2Pk);
         address attester3 = vm.addr(attester3Pk);
 
-        // Pre-commission legacy migration route enabled prior to 2-of-3 graduation
-        locker.setLegacyRoutesEnabled(true);
-
         locker.proposeAddAttester(attester2);
         vm.warp(locker.addAttesterTimelockUnlock());
         locker.executeAddAttester();
@@ -742,49 +743,42 @@ contract MosooLockerTest is Test {
         } catch {}
     }
 
-    function test_disable_legacy_routes_governance_and_v2_quorum_preservation() public {
-        vm.deal(user, 5 ether);
-        vm.prank(user);
-        locker.depositETH{value: 2 ether}(bytes32(uint256(0x1111)));
+    function test_legacy_v1_routes_permanently_retired() public {
+        assertFalse(locker.legacyRoutesEnabled(), "legacy routes permanently disabled in v5");
+        assertTrue(locker.legacyRoutesPermanentlyDisabled(), "legacy routes permanently retired in v5");
 
-        // 1. Initial state: legacy routes are strictly disabled by default (Safe-by-default for new deployments)
-        assertTrue(!locker.legacyRoutesEnabled(), "legacy routes should default to disabled for safety");
-
-        // 2. Legacy unlockETH MUST revert immediately by default
         bytes32 burnId = keccak256("test_legacy_burn");
-        try locker.unlockETH(burnId, 1 ether, payable(user), bytes32(uint256(0x2222)), 1, 100, "") {
-            revert("unlockETH MUST revert when legacy routes disabled by default");
-        } catch {}
+        (bool okEth,) = address(locker).call(
+            abi.encodeWithSignature(
+                "unlockETH(bytes32,uint256,address,bytes32,uint64,uint64,bytes)",
+                burnId,
+                1 ether,
+                user,
+                bytes32(uint256(0x2222)),
+                uint64(1),
+                uint64(100),
+                ""
+            )
+        );
+        assertFalse(okEth, "V1 unlockETH selector must not exist");
 
-        // 3. Non-owner cannot enable legacy routes
-        vm.prank(user);
-        try locker.setLegacyRoutesEnabled(true) {
-            revert("Non-owner enable legacy routes MUST revert");
-        } catch {}
+        (bool okErc20,) = address(locker).call(
+            abi.encodeWithSignature(
+                "unlockERC20(bytes32,address,uint256,address,bytes32,uint64,uint64,bytes)",
+                burnId,
+                address(token),
+                1 ether,
+                user,
+                bytes32(uint256(0x2222)),
+                uint64(1),
+                uint64(100),
+                ""
+            )
+        );
+        assertFalse(okErc20, "V1 unlockERC20 selector must not exist");
 
-        // 4. Owner enables legacy routes for migration
-        locker.setLegacyRoutesEnabled(true);
-        assertTrue(locker.legacyRoutesEnabled(), "legacy routes should be enabled after owner call");
-
-        // 5. Owner can disable legacy routes again
-        locker.disableLegacyRoutes();
-        assertTrue(!locker.legacyRoutesEnabled(), "legacy routes should be disabled");
-
-        // 6. Legacy unlockERC20 MUST revert when legacy routes disabled
-        try locker.unlockERC20(burnId, address(0x1234), 1 ether, user, bytes32(uint256(0x2222)), 1, 100, "") {
-            revert("unlockERC20 MUST revert when legacy routes disabled");
-        } catch {}
-
-        // 7. Permanently retire legacy routes
-        assertFalse(locker.legacyRoutesPermanentlyDisabled(), "should not be permanently disabled initially");
-        locker.permanentlyRetireLegacyRoutes();
-        assertTrue(locker.legacyRoutesPermanentlyDisabled(), "should be permanently disabled");
-        assertFalse(locker.legacyRoutesEnabled(), "legacy routes must be disabled");
-
-        // 8. Attempting to re-enable legacy routes MUST revert with LegacyRoutesPermanentlyRetired
-        try locker.setLegacyRoutesEnabled(true) {
-            revert("setLegacyRoutesEnabled(true) MUST revert once permanently retired");
-        } catch {}
+        (bool okToggle,) = address(locker).call(abi.encodeWithSignature("setLegacyRoutesEnabled(bool)", true));
+        assertFalse(okToggle, "V1 setLegacyRoutesEnabled selector must not exist");
     }
 
     function test_shielded_eth_and_erc20_commitments_zero_leak() public {
@@ -947,10 +941,8 @@ contract MosooLockerTest is Test {
             revert("proposeQuorum(1) MUST revert once productionCommissioned");
         } catch {}
 
-        // Re-enabling legacy V1 routes MUST revert once productionCommissioned
-        try locker.setLegacyRoutesEnabled(true) {
-            revert("setLegacyRoutesEnabled(true) MUST revert once productionCommissioned");
-        } catch {}
+        // Legacy V1 routes are permanently retired in v5
+        assertTrue(locker.legacyRoutesPermanentlyDisabled(), "legacy routes must be permanently retired");
     }
 
     function test_guardian_owner_independence_across_rotations() public {
@@ -1179,12 +1171,28 @@ contract MosooLockerTest is Test {
         assertEq(token.balanceOf(recipient), balBefore + withdrawAmt, "ERC20 withdrawal should settle after delay");
         assertEq(locker.queuedWithdrawalPayloadHash(burnNullifier), bytes32(0), "ERC20 payload hash cleared");
 
-        // Verify Sepolia canonical defaults match M-08 thresholds
+        // Non-Sepolia deployment (31337) must NOT auto-allowlist hardcoded Sepolia USDC/USDT
+        assertFalse(
+            locker.isTokenAllowed(0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238),
+            "non-Sepolia chain must not auto-allow Sepolia USDC"
+        );
+        // On Sepolia (chainid == 11155111), canonical USDC/USDT defaults are initialized
+        vm.chainId(11155111);
+        MosooLocker sepoliaLocker = new MosooLocker(attesterAuthority, guardian, address(0));
         assertEq(
-            locker.largeWithdrawalThresholdERC20(0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238),
+            sepoliaLocker.largeWithdrawalThresholdERC20(0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238),
             10_000 * 10**6,
             "Sepolia USDC large threshold mismatch"
         );
+        assertTrue(
+            sepoliaLocker.isAssetDenomination(0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238, 100 * 10**6),
+            "Sepolia USDC 100 denomination must be isolated per asset"
+        );
+        assertFalse(
+            sepoliaLocker.isAssetDenomination(address(0), 100 * 10**6),
+            "ETH must NOT accept 6-decimal USDC denomination"
+        );
+        vm.chainId(31337);
     }
 
     function test_rolling_limit_reduction_and_merkle_bounds() public {
@@ -1289,5 +1297,544 @@ contract MosooLockerTest is Test {
         locker.unlockShieldedERC20(burnId, srcInst, address(token), amt, user, sigs);
         assertEq(locker.queuedWithdrawalUnlockTime(burnId), 0, "queued unlockTime must clear");
         assertEq(locker.queuedWithdrawalPayloadHash(burnId), bytes32(0), "queued payloadHash must clear");
+    }
+
+    function test_zk_only_mode_blocks_committee_and_allows_zk() public {
+        MockLockerZkVerifier zkMock = new MockLockerZkVerifier();
+        locker.setZkBurnVerifier(address(zkMock));
+
+        // Commission locker (2-of-2 committee) so enableZkOnlyMode prerequisite holds
+        uint256 attester2Pk = 0xB22CE;
+        address[] memory extra = new address[](1);
+        extra[0] = vm.addr(attester2Pk);
+        locker.commissionLocker(extra, 2);
+
+        // Non-owner cannot enable ZK-only mode
+        vm.prank(user);
+        try locker.enableZkOnlyMode() {
+            revert("non-owner enableZkOnlyMode MUST revert");
+        } catch {}
+
+        // Owner enables irreversible ZK-only mode
+        locker.enableZkOnlyMode();
+        assertTrue(locker.zkOnlyMode(), "zkOnlyMode must be true");
+
+        vm.prank(user);
+        locker.depositShieldedETH{value: 2 ether}(keccak256("zk_only_dep"));
+
+        // Attester-signed shielded unlock MUST revert with ZkOnlyModeActive
+        bytes32 burnId = keccak256("zk_only_committee_burn");
+        bytes32 srcInst = bytes32(uint256(0x9999));
+        bytes32 sh = keccak256(
+            abi.encode(locker.SHIELDED_BURN_ETH_TYPEHASH(), burnId, srcInst, user, 1 ether)
+        );
+        bytes32 digest = keccak256(abi.encodePacked("\x19\x01", locker.DOMAIN_SEPARATOR(), sh));
+        bytes[] memory sigs = new bytes[](2);
+        uint256 pkA = attesterPk;
+        uint256 pkB = attester2Pk;
+        if (attesterAuthority > extra[0]) {
+            pkA = attester2Pk;
+            pkB = attesterPk;
+        }
+        (uint8 va, bytes32 ra, bytes32 sa) = vm.sign(pkA, digest);
+        (uint8 vb, bytes32 rb, bytes32 sb) = vm.sign(pkB, digest);
+        sigs[0] = abi.encodePacked(ra, sa, va);
+        sigs[1] = abi.encodePacked(rb, sb, vb);
+
+        try locker.unlockShieldedETH(burnId, srcInst, 1 ether, payable(user), sigs) {
+            revert("committee unlock MUST revert when zkOnlyMode active");
+        } catch (bytes memory err) {
+            assertEq(bytes4(err), MosooLocker.ZkOnlyModeActive.selector, "expected ZkOnlyModeActive");
+        }
+
+        // ZK proof unlock succeeds even while committee routes are disabled
+        uint256 balBefore = user.balance;
+        bytes memory journal = abi.encode(burnId, srcInst, address(0), user, uint256(1 ether));
+        locker.unlockShieldedWithZkProof(hex"01", journal);
+        assertTrue(locker.executedBurns(burnId), "ZK unlock must execute");
+        assertEq(user.balance - balBefore, 1 ether, "user must receive 1 ETH");
+    }
+
+    function test_per_token_pause_guardian_and_owner_unpause() public {
+        vm.prank(user);
+        token.approve(address(locker), 200 ether);
+
+        // Unauthorized caller cannot emergency-pause a token
+        vm.prank(user);
+        try locker.emergencyPauseToken(address(token)) {
+            revert("non-guardian emergencyPauseToken MUST revert");
+        } catch {}
+
+        // Guardian pauses only ERC20 token
+        vm.prank(guardian);
+        locker.emergencyPauseToken(address(token));
+        assertTrue(locker.isTokenPaused(address(token)), "token must be paused");
+
+        // ERC20 deposit reverts with TokenPaused, while native ETH deposit still succeeds
+        vm.prank(user);
+        try locker.depositShieldedERC20(address(token), 50 ether, keccak256("paused_tok")) {
+            revert("paused token deposit MUST revert");
+        } catch (bytes memory err) {
+            assertEq(bytes4(err), MosooLocker.TokenPaused.selector, "expected TokenPaused");
+        }
+
+        vm.prank(user);
+        locker.depositShieldedETH{value: 1 ether}(keccak256("eth_still_open"));
+        assertEq(locker.totalLockedETH(), 1 ether, "ETH deposit must remain unaffected");
+
+        // Guardian cannot unpause; only owner can
+        vm.prank(guardian);
+        try locker.setTokenPaused(address(token), false) {
+            revert("guardian setTokenPaused(false) MUST revert");
+        } catch {}
+
+        locker.setTokenPaused(address(token), false);
+        vm.prank(user);
+        locker.depositShieldedERC20(address(token), 50 ether, keccak256("unpaused_tok"));
+        assertEq(locker.totalLockedERC20(address(token)), 50 ether, "unpaused token deposit must succeed");
+    }
+
+    function test_per_asset_denomination_enforcement_and_timelock() public {
+        locker.setStrictFixedDenominationMode(true);
+        locker.setAssetDenomination(address(token), 100 ether, true);
+        assertTrue(locker.isAssetDenomination(address(token), 100 ether), "100 token denom must be enabled");
+
+        vm.prank(user);
+        token.approve(address(locker), 300 ether);
+
+        // Non-standard ERC20 denomination reverts
+        vm.prank(user);
+        try locker.depositShieldedERC20(address(token), 75 ether, keccak256("bad_denom_tok")) {
+            revert("non-standard ERC20 amount MUST revert in strict mode");
+        } catch (bytes memory err) {
+            assertEq(bytes4(err), MosooLocker.InvalidDenomination.selector, "expected InvalidDenomination");
+        }
+
+        // Allowed ERC20 denomination succeeds
+        vm.prank(user);
+        locker.depositShieldedERC20(address(token), 100 ether, keccak256("good_denom_tok"));
+
+        // Post-commissioning requires proposeAssetDenomination + timelock
+        uint256 attester2Pk = 0xB22CE;
+        address[] memory extra = new address[](1);
+        extra[0] = vm.addr(attester2Pk);
+        locker.commissionLocker(extra, 2);
+
+        try locker.setAssetDenomination(address(token), 250 ether, true) {
+            revert("direct setAssetDenomination post-commission MUST revert");
+        } catch {}
+
+        locker.proposeAssetDenomination(address(token), 250 ether, true);
+        vm.warp(block.timestamp + locker.GOVERNANCE_TIMELOCK_DELAY() + 1);
+        locker.executeStandardDenomination();
+        assertTrue(locker.isAssetDenomination(address(token), 250 ether), "proposed asset denom must apply");
+    }
+
+    function test_security_hardening_guards() public {
+        // 1. EMPTY_LEAF_HASH cannot be deposited as shielded commitment
+        bytes32 emptyLeaf = keccak256("mosoo_empty_leaf_v1");
+        vm.prank(user);
+        try locker.depositShieldedETH{value: 1 ether}(emptyLeaf) {
+            revert("EMPTY_LEAF_HASH commitment MUST revert");
+        } catch (bytes memory err) {
+            assertEq(bytes4(err), MosooLocker.ZeroCommitment.selector, "expected ZeroCommitment");
+        }
+
+        // 2. Non-Sepolia chainid constructor does NOT allowlist hardcoded Sepolia USDC
+        vm.chainId(1);
+        MosooLocker mainnetLocker = new MosooLocker(attesterAuthority, guardian, address(0));
+        address sepoliaUsdc = 0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238;
+        assertFalse(mainnetLocker.isTokenAllowed(sepoliaUsdc), "Sepolia USDC must not be auto-allowlisted off Sepolia");
+
+        // 3. Recipient == address(locker) reverts on unlock
+        vm.prank(user);
+        locker.depositETH{value: 2 ether}(bytes32(uint256(0xAA)));
+        bytes32 srcInst = bytes32(uint256(0x7777));
+        bytes32 lezOwner = bytes32(uint256(0xAA));
+        bytes32 burnSelf = keccak256("self_recipient_burn");
+        bytes32 shSelf = keccak256(
+            abi.encode(
+                locker.BURN_ETH_V2_TYPEHASH(),
+                burnSelf,
+                srcInst,
+                address(locker),
+                1 ether,
+                lezOwner,
+                uint64(1),
+                uint64(900)
+            )
+        );
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(
+            attesterPk,
+            keccak256(abi.encodePacked("\x19\x01", locker.DOMAIN_SEPARATOR(), shSelf))
+        );
+        try locker.unlockETHWithInstance(
+            burnSelf,
+            srcInst,
+            1 ether,
+            payable(address(locker)),
+            lezOwner,
+            1,
+            900,
+            abi.encodePacked(r, s, v)
+        ) {
+            revert("recipient == locker MUST revert");
+        } catch {}
+
+        // 4. Commissioned ERC20 with zero largeWithdrawalThresholdERC20 fails closed into 24h queue
+        locker.proposeDailyWithdrawalLimitERC20(address(token), 5_000 ether);
+        vm.warp(block.timestamp + locker.GOVERNANCE_TIMELOCK_DELAY() + 1);
+        locker.executeDailyWithdrawalLimitERC20(address(token));
+        vm.prank(user);
+        token.approve(address(locker), 500 ether);
+        vm.prank(user);
+        locker.depositShieldedERC20(address(token), 500 ether, keccak256("comm_zero_thresh"));
+
+        uint256 attester2Pk = 0xB22CE;
+        address[] memory extra = new address[](1);
+        extra[0] = vm.addr(attester2Pk);
+        locker.commissionLocker(extra, 2);
+
+        bytes32 tokBurn = keccak256("comm_zero_thresh_burn");
+        bytes32 tokSh = keccak256(
+            abi.encode(locker.SHIELDED_BURN_ERC20_TYPEHASH(), tokBurn, srcInst, address(token), user, 10 ether)
+        );
+        bytes32 tokDigest = keccak256(abi.encodePacked("\x19\x01", locker.DOMAIN_SEPARATOR(), tokSh));
+        uint256 pkA = attesterPk;
+        uint256 pkB = attester2Pk;
+        if (attesterAuthority > extra[0]) {
+            pkA = attester2Pk;
+            pkB = attesterPk;
+        }
+        (uint8 va, bytes32 ra, bytes32 sa) = vm.sign(pkA, tokDigest);
+        (uint8 vb, bytes32 rb, bytes32 sb) = vm.sign(pkB, tokDigest);
+        bytes[] memory qsigs = new bytes[](2);
+        qsigs[0] = abi.encodePacked(ra, sa, va);
+        qsigs[1] = abi.encodePacked(rb, sb, vb);
+
+        locker.unlockShieldedERC20(tokBurn, srcInst, address(token), 10 ether, user, qsigs);
+        assertTrue(locker.queuedWithdrawalUnlockTime(tokBurn) > block.timestamp, "commissioned zero threshold must queue");
+    }
+
+    function test_fee_on_transfer_shielded_erc20_accounting() public {
+        MockFeeOnTransferERC20 feeTok = new MockFeeOnTransferERC20();
+        locker.setTokenAllowed(address(feeTok), true);
+        feeTok.mint(user, 1000 ether);
+        vm.prank(user);
+        feeTok.approve(address(locker), 100 ether);
+
+        vm.prank(user);
+        locker.depositShieldedERC20(address(feeTok), 100 ether, keccak256("fot_shielded"));
+        assertEq(locker.totalLockedERC20(address(feeTok)), 95 ether, "must account net received tokens");
+        assertEq(feeTok.balanceOf(address(locker)), 95 ether, "vault balance must match net amount");
+    }
+
+    function test_reentrancy_blocked_on_unlock() public {
+        ReentrantEthAttacker attacker = new ReentrantEthAttacker(locker);
+        vm.prank(user);
+        locker.depositETH{value: 5 ether}(bytes32(uint256(0xAA)));
+
+        bytes32 srcInst = bytes32(uint256(0x7777));
+        bytes32 lezOwner = bytes32(uint256(0xAA));
+        bytes32 burnId = keccak256(
+            abi.encodePacked(
+                "mosoo_burn_v2",
+                block.chainid,
+                srcInst,
+                lezOwner,
+                payable(address(attacker)),
+                uint256(1 ether),
+                uint64(1),
+                uint64(100)
+            )
+        );
+        bytes32 sh = keccak256(
+            abi.encode(
+                locker.BURN_ETH_V2_TYPEHASH(),
+                burnId,
+                srcInst,
+                address(attacker),
+                1 ether,
+                lezOwner,
+                uint64(1),
+                uint64(100)
+            )
+        );
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(
+            attesterPk,
+            keccak256(abi.encodePacked("\x19\x01", locker.DOMAIN_SEPARATOR(), sh))
+        );
+        bytes memory sig = abi.encodePacked(r, s, v);
+        attacker.configure(burnId, srcInst, lezOwner, sig);
+
+        // Execute outer unlock: attacker re-enters inside receive(), gets caught cleanly by ReentrancyGuard
+        locker.unlockETHWithInstance(burnId, srcInst, 1 ether, payable(address(attacker)), lezOwner, 1, 100, sig);
+        assertTrue(attacker.reenterFailed(), "reentrant nested unlock call must revert");
+        assertEq(address(attacker).balance, 1 ether, "attacker must receive only 1 ETH once");
+        assertEq(locker.totalLockedETH(), 4 ether, "vault locked ETH must reflect single 1 ETH unlock");
+    }
+
+    function testFuzz_v2_malleability_and_replay_rejected(
+        uint256 rawAmount,
+        bytes32 sourceInstance,
+        uint64 burnNonce,
+        uint64 lezSlot
+    ) public {
+        uint256 amount = (rawAmount % 9 ether) + 1;
+        vm.assume(sourceInstance != bytes32(0));
+
+        vm.prank(user);
+        locker.depositETH{value: 10 ether}(bytes32(uint256(0xAA)));
+
+        bytes32 lezOwner = bytes32(uint256(0xAA));
+        bytes32 burnId = keccak256(
+            abi.encodePacked("mosoo_burn_v2", block.chainid, sourceInstance, lezOwner, user, amount, burnNonce, lezSlot)
+        );
+        bytes32 sh = keccak256(
+            abi.encode(locker.BURN_ETH_V2_TYPEHASH(), burnId, sourceInstance, user, amount, lezOwner, burnNonce, lezSlot)
+        );
+        bytes32 digest = keccak256(abi.encodePacked("\x19\x01", locker.DOMAIN_SEPARATOR(), sh));
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(attesterPk, digest);
+
+        // Flip to high-s malleable form (s' = secp256k1n - s, v' = 27 <-> 28) -> MUST revert
+        uint256 secp256k1N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141;
+        bytes32 malleableS = bytes32(secp256k1N - uint256(s));
+        uint8 malleableV = v == 27 ? 28 : 27;
+        try locker.unlockETHWithInstance(
+            burnId,
+            sourceInstance,
+            amount,
+            payable(user),
+            lezOwner,
+            burnNonce,
+            lezSlot,
+            abi.encodePacked(r, malleableS, malleableV)
+        ) {
+            revert("malleable high-s signature MUST revert");
+        } catch (bytes memory err) {
+            assertEq(bytes4(err), MosooLocker.InvalidBurnProof.selector, "expected InvalidBurnProof for high-s");
+        }
+
+        // Canonical signature succeeds once
+        locker.unlockETHWithInstance(
+            burnId,
+            sourceInstance,
+            amount,
+            payable(user),
+            lezOwner,
+            burnNonce,
+            lezSlot,
+            abi.encodePacked(r, s, v)
+        );
+        assertTrue(locker.executedBurns(burnId), "burnId must be marked executed");
+
+        // Replay MUST revert
+        try locker.unlockETHWithInstance(
+            burnId,
+            sourceInstance,
+            amount,
+            payable(user),
+            lezOwner,
+            burnNonce,
+            lezSlot,
+            abi.encodePacked(r, s, v)
+        ) {
+            revert("replay MUST revert");
+        } catch (bytes memory err2) {
+            assertEq(bytes4(err2), MosooLocker.BurnAlreadyExecuted.selector, "expected BurnAlreadyExecuted");
+        }
+    }
+}
+
+contract MockLockerZkVerifier {
+    function verifyOutboundBurn(
+        bytes calldata seal,
+        bytes calldata journal
+    )
+        external
+        pure
+        returns (
+            bytes32 burnNullifier,
+            bytes32 sourceInstance,
+            address assetToken,
+            address recipient,
+            uint256 amount
+        )
+    {
+        require(seal.length > 0, "empty seal");
+        (burnNullifier, sourceInstance, assetToken, recipient, amount) = abi.decode(
+            journal,
+            (bytes32, bytes32, address, address, uint256)
+        );
+    }
+}
+
+contract MockFeeOnTransferERC20 is MockERC20 {
+    function transferFrom(address from, address to, uint256 amount) external override returns (bool) {
+        require(balanceOf[from] >= amount, "insufficient");
+        require(allowance[from][msg.sender] >= amount, "allowance");
+        allowance[from][msg.sender] -= amount;
+        balanceOf[from] -= amount;
+        uint256 fee = amount / 20; // 5% fee
+        balanceOf[to] += (amount - fee);
+        return true;
+    }
+}
+
+contract ReentrantEthAttacker {
+    MosooLocker internal immutable locker;
+    bytes32 internal burnId;
+    bytes32 internal sourceInstance;
+    bytes32 internal lezOwner;
+    bytes internal sig;
+    bool public reenterFailed;
+
+    constructor(MosooLocker _locker) {
+        locker = _locker;
+    }
+
+    function configure(bytes32 _burnId, bytes32 _src, bytes32 _owner, bytes memory _sig) external {
+        burnId = _burnId;
+        sourceInstance = _src;
+        lezOwner = _owner;
+        sig = _sig;
+    }
+
+    receive() external payable {
+        try locker.unlockETHWithInstance(
+            burnId,
+            sourceInstance,
+            1 ether,
+            payable(address(this)),
+            lezOwner,
+            1,
+            100,
+            sig
+        ) {
+            reenterFailed = false;
+        } catch {
+            reenterFailed = true;
+        }
+    }
+}
+
+contract MosooLockerHandler {
+    Vm internal constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+    MosooLocker public immutable locker;
+    MockERC20 public immutable token;
+    uint256 internal immutable attesterPk;
+    address public immutable beneficiary;
+    uint64 public nonceSeq;
+    uint256 public ghostCommitCount;
+    uint256 public ghostEthDeposited;
+    uint256 public ghostEthUnlocked;
+    uint256 public ghostErc20Deposited;
+
+    constructor(MosooLocker _locker, MockERC20 _token, uint256 _attesterPk, address _beneficiary) {
+        locker = _locker;
+        token = _token;
+        attesterPk = _attesterPk;
+        beneficiary = _beneficiary;
+    }
+
+    function depositShieldedEth(uint256 rawAmount) external {
+        uint256 amount = (rawAmount % 5 ether) + 1;
+        ghostCommitCount += 1;
+        ghostEthDeposited += amount;
+        bytes32 comm = keccak256(abi.encodePacked("inv_eth_comm", ghostCommitCount, amount));
+        vm.deal(beneficiary, amount);
+        vm.prank(beneficiary);
+        locker.depositShieldedETH{value: amount}(comm);
+    }
+
+    function depositShieldedErc20(uint256 rawAmount) external {
+        uint256 amount = (rawAmount % 500 ether) + 1;
+        ghostCommitCount += 1;
+        ghostErc20Deposited += amount;
+        bytes32 comm = keccak256(abi.encodePacked("inv_tok_comm", ghostCommitCount, amount));
+        token.mint(beneficiary, amount);
+        vm.prank(beneficiary);
+        token.approve(address(locker), amount);
+        vm.prank(beneficiary);
+        locker.depositShieldedERC20(address(token), amount, comm);
+    }
+
+    function unlockEthUnderCap(uint256 rawAmount) external {
+        uint256 locked = locker.totalLockedETH();
+        if (locked == 0) return;
+        uint256 amount = (rawAmount % locked) + 1;
+        if (amount > 9 ether) amount = 9 ether;
+        nonceSeq += 1;
+        bytes32 burnId = keccak256(abi.encodePacked("inv_eth_burn", nonceSeq, amount));
+        bytes32 srcInst = bytes32(uint256(0x7777));
+        bytes32 sh = keccak256(
+            abi.encode(locker.SHIELDED_BURN_ETH_TYPEHASH(), burnId, srcInst, beneficiary, amount)
+        );
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(
+            attesterPk,
+            keccak256(abi.encodePacked("\x19\x01", locker.DOMAIN_SEPARATOR(), sh))
+        );
+        bytes[] memory sigs = new bytes[](1);
+        sigs[0] = abi.encodePacked(r, s, v);
+        try locker.unlockShieldedETH(burnId, srcInst, amount, payable(beneficiary), sigs) {
+            ghostEthUnlocked += amount;
+        } catch {}
+    }
+
+    function warpForward(uint256 delta) external {
+        uint256 step = (delta % 2 days) + 1;
+        vm.warp(block.timestamp + step);
+    }
+}
+
+contract MosooLockerInvariantTest is Test {
+    MosooLocker public locker;
+    MockERC20 public token;
+    MosooLockerHandler public handler;
+    address[] internal targets;
+
+    function setUp() public {
+        uint256 attPk = 0xA11CE;
+        address att = vm.addr(attPk);
+        address guard = address(0x60A4D);
+        address ben = address(0xB0B);
+        locker = new MosooLocker(att, guard, address(0));
+        token = new MockERC20();
+        locker.setTokenAllowed(address(token), true);
+        handler = new MosooLockerHandler(locker, token, attPk, ben);
+        targets.push(address(handler));
+    }
+
+    function targetContracts() external view returns (address[] memory) {
+        return targets;
+    }
+
+    function invariant_eth_solvency() public view {
+        assertTrue(address(locker).balance >= locker.totalLockedETH(), "vault ETH balance below totalLockedETH");
+        assertEq(
+            locker.totalLockedETH(),
+            handler.ghostEthDeposited() - handler.ghostEthUnlocked(),
+            "locked ETH must equal ghost deposited minus unlocked"
+        );
+    }
+
+    function invariant_erc20_solvency() public view {
+        assertTrue(
+            token.balanceOf(address(locker)) >= locker.totalLockedERC20(address(token)),
+            "vault ERC20 balance below totalLockedERC20"
+        );
+        assertEq(
+            locker.totalLockedERC20(address(token)),
+            handler.ghostErc20Deposited(),
+            "locked ERC20 must equal ghost deposited"
+        );
+    }
+
+    function invariant_merkle_root_history_preserved() public view {
+        assertTrue(
+            locker.knownDepositRoots(locker.currentCommitmentRoot()),
+            "currentCommitmentRoot must always be known"
+        );
+        assertEq(locker.nextCommitmentIndex(), handler.ghostCommitCount(), "leaf index must match deposits");
     }
 }

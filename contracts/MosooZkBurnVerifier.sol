@@ -69,6 +69,7 @@ contract MosooZkBurnVerifier is IMosooZkBurnVerifier {
     bytes32 public immutable genesisLezStateRoot;
 
     address public owner;
+    address public pendingOwner;
     bool public zkStrictMode;
 
     bytes32 public latestProvenRoot;
@@ -99,6 +100,8 @@ contract MosooZkBurnVerifier is IMosooZkBurnVerifier {
         uint64 lezSlot
     );
     event ZkStrictModeEnabled(address indexed by);
+    event OwnershipTransferStarted(address indexed previousOwner, address indexed newOwner);
+    event OwnershipTransferred(address indexed previousOwner, address indexed newOwner);
 
     error ZeroAddress();
     error InvalidImageId();
@@ -156,16 +159,21 @@ contract MosooZkBurnVerifier is IMosooZkBurnVerifier {
         latestPureZkRoot = _genesisLezStateRoot;
         latestPureZkSlot = _genesisSlot;
 
-        if (!_zkStrictMode && _committeeAttesters.length > 0) {
-            if (_requiredQuorum == 0 || _requiredQuorum > _committeeAttesters.length) {
-                revert InvalidQuorumSignatures();
+        emit OwnershipTransferred(address(0), msg.sender);
+        if (!_zkStrictMode) {
+            if (_committeeAttesters.length == 0) {
+                if (_requiredQuorum != 0) revert InvalidQuorumSignatures();
+            } else {
+                if (_requiredQuorum == 0 || _requiredQuorum > _committeeAttesters.length) {
+                    revert InvalidQuorumSignatures();
+                }
+                for (uint256 i = 0; i < _committeeAttesters.length; i++) {
+                    address att = _committeeAttesters[i];
+                    if (att == address(0) || isAttester[att]) revert InvalidQuorumSignatures();
+                    isAttester[att] = true;
+                }
+                requiredQuorum = _requiredQuorum;
             }
-            for (uint256 i = 0; i < _committeeAttesters.length; i++) {
-                address att = _committeeAttesters[i];
-                if (att == address(0) || isAttester[att]) revert InvalidQuorumSignatures();
-                isAttester[att] = true;
-            }
-            requiredQuorum = _requiredQuorum;
         }
     }
 
@@ -179,6 +187,22 @@ contract MosooZkBurnVerifier is IMosooZkBurnVerifier {
                 address(this)
             )
         );
+    }
+
+    /// @notice Initiate two-step ownership handover (e.g. deployer -> governance multisig).
+    function transferOwnership(address _newOwner) external {
+        if (msg.sender != owner) revert Unauthorized();
+        if (_newOwner == address(0)) revert ZeroAddress();
+        pendingOwner = _newOwner;
+        emit OwnershipTransferStarted(owner, _newOwner);
+    }
+
+    /// @notice Complete pending two-step ownership transfer.
+    function acceptOwnership() external {
+        if (msg.sender != pendingOwner) revert Unauthorized();
+        emit OwnershipTransferred(owner, pendingOwner);
+        owner = pendingOwner;
+        pendingOwner = address(0);
     }
 
     /// @notice Permanently disable committee-checkpoint roots and enforce 100% ZK state transitions.
@@ -231,7 +255,10 @@ contract MosooZkBurnVerifier is IMosooZkBurnVerifier {
             if (
                 !parentPureZk
                     || isPureZkRoot[newStateRoot]
-                    || rootOrigin[newStateRoot] != RootOrigin.CommitteeCheckpoint
+                    || (
+                        rootOrigin[newStateRoot] != RootOrigin.CommitteeCheckpoint
+                            && rootOrigin[newStateRoot] != RootOrigin.ZkStateTransition
+                    )
                     || rootSlot[newStateRoot] != newSlot
             ) {
                 revert InvalidStateRoot();

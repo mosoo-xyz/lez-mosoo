@@ -585,5 +585,209 @@ contract MosooZkBurnVerifierTest is Test {
         assertTrue(transVerifier.isPureZkRoot(cpRoot), "promoted root MUST now be pure-ZK");
         assertEq(transVerifier.latestPureZkRoot(), cpRoot, "pure-ZK tip MUST advance to promoted root");
         assertEq(uint256(transVerifier.latestPureZkSlot()), uint256(cpSlot), "pure-ZK slot MUST advance");
+
+        // 4. Child ZkStateTransition root produced BEFORE enableZkStrictMode() MUST also promote (no deadlock)
+        address[] memory comm2 = new address[](2);
+        comm2[0] = attester1;
+        comm2[1] = attester2;
+        MosooZkBurnVerifier chainedVerifier = new MosooZkBurnVerifier(
+            address(risc0),
+            OUTBOUND_IMAGE_ID,
+            STATE_IMAGE_ID,
+            address(locker),
+            SOURCE_INSTANCE,
+            GENESIS_ROOT,
+            GENESIS_SLOT,
+            false,
+            comm2,
+            2
+        );
+        bytes32 cpDigest2 = keccak256(
+            abi.encodePacked(
+                "\x19\x01",
+                chainedVerifier.DOMAIN_SEPARATOR(),
+                keccak256(abi.encode(chainedVerifier.LEZ_STATE_ROOT_TYPEHASH(), SOURCE_INSTANCE, cpRoot, cpSlot))
+            )
+        );
+        (uint8 v1b, bytes32 r1b, bytes32 s1b) = vm.sign(ATTESTER1_PK, cpDigest2);
+        (uint8 v2b, bytes32 r2b, bytes32 s2b) = vm.sign(ATTESTER2_PK, cpDigest2);
+        bytes[] memory sigs2 = new bytes[](2);
+        if (attester1 < attester2) {
+            sigs2[0] = abi.encodePacked(r1b, s1b, v1b);
+            sigs2[1] = abi.encodePacked(r2b, s2b, v2b);
+        } else {
+            sigs2[0] = abi.encodePacked(r2b, s2b, v2b);
+            sigs2[1] = abi.encodePacked(r1b, s1b, v1b);
+        }
+        chainedVerifier.registerCommitteeStateRoot(SOURCE_INSTANCE, cpRoot, cpSlot, sigs2);
+
+        bytes32 preStrictChild = keccak256("pre_strict_zk_child_root");
+        uint64 preStrictChildSlot = cpSlot + 10;
+        bytes memory preChildJournal = _encodeStateJournal(
+            block.chainid,
+            address(chainedVerifier),
+            SOURCE_INSTANCE,
+            cpRoot,
+            preStrictChild,
+            cpSlot,
+            preStrictChildSlot
+        );
+        chainedVerifier.advanceLezStateRootWithProof(
+            risc0.expectedSeal(STATE_IMAGE_ID, sha256(preChildJournal)),
+            preChildJournal
+        );
+        assertFalse(chainedVerifier.isPureZkRoot(preStrictChild), "pre-strict child starts non-pure-ZK");
+
+        chainedVerifier.enableZkStrictMode();
+        assertEq(chainedVerifier.latestProvenRoot(), GENESIS_ROOT, "strict mode rolls tip back to genesis");
+
+        bytes memory reProveCp = _encodeStateJournal(
+            block.chainid,
+            address(chainedVerifier),
+            SOURCE_INSTANCE,
+            GENESIS_ROOT,
+            cpRoot,
+            GENESIS_SLOT,
+            cpSlot
+        );
+        chainedVerifier.advanceLezStateRootWithProof(
+            risc0.expectedSeal(STATE_IMAGE_ID, sha256(reProveCp)),
+            reProveCp
+        );
+        bytes memory reProveChild = _encodeStateJournal(
+            block.chainid,
+            address(chainedVerifier),
+            SOURCE_INSTANCE,
+            cpRoot,
+            preStrictChild,
+            cpSlot,
+            preStrictChildSlot
+        );
+        chainedVerifier.advanceLezStateRootWithProof(
+            risc0.expectedSeal(STATE_IMAGE_ID, sha256(reProveChild)),
+            reProveChild
+        );
+        assertTrue(chainedVerifier.isPureZkRoot(preStrictChild), "pre-strict ZkStateTransition child must promote cleanly");
+        assertEq(chainedVerifier.latestPureZkRoot(), preStrictChild, "latestPureZkRoot must advance to promoted child");
+        assertEq(uint256(chainedVerifier.latestPureZkSlot()), uint256(preStrictChildSlot), "latestPureZkSlot must advance");
+    }
+
+    function test_zk_verifier_ownership_transfer_and_quorum_validation() public {
+        address[] memory empty = new address[](0);
+        try new MosooZkBurnVerifier(
+            address(risc0),
+            OUTBOUND_IMAGE_ID,
+            STATE_IMAGE_ID,
+            address(locker),
+            SOURCE_INSTANCE,
+            GENESIS_ROOT,
+            GENESIS_SLOT,
+            false,
+            empty,
+            1
+        ) {
+            revert("empty committee with non-zero quorum MUST revert");
+        } catch (bytes memory err) {
+            assertEq(uint256(uint32(bytes4(err))), uint256(uint32(MosooZkBurnVerifier.InvalidQuorumSignatures.selector)), "expected InvalidQuorumSignatures");
+        }
+
+        address nextOwner = address(0xA11CE99);
+        vm.prank(nextOwner);
+        try zkVerifier.transferOwnership(nextOwner) {
+            revert("non-owner transferOwnership MUST revert");
+        } catch (bytes memory err) {
+            assertEq(uint256(uint32(bytes4(err))), uint256(uint32(MosooZkBurnVerifier.Unauthorized.selector)), "expected Unauthorized");
+        }
+
+        try zkVerifier.transferOwnership(address(0)) {
+            revert("zero pending owner MUST revert");
+        } catch (bytes memory err) {
+            assertEq(uint256(uint32(bytes4(err))), uint256(uint32(MosooZkBurnVerifier.ZeroAddress.selector)), "expected ZeroAddress");
+        }
+
+        zkVerifier.transferOwnership(nextOwner);
+        assertEq(zkVerifier.pendingOwner(), nextOwner, "pendingOwner mismatch");
+
+        vm.prank(address(0xDEAD));
+        try zkVerifier.acceptOwnership() {
+            revert("non-pending caller acceptOwnership MUST revert");
+        } catch (bytes memory err) {
+            assertEq(uint256(uint32(bytes4(err))), uint256(uint32(MosooZkBurnVerifier.Unauthorized.selector)), "expected Unauthorized on accept");
+        }
+
+        vm.prank(nextOwner);
+        zkVerifier.acceptOwnership();
+        assertEq(zkVerifier.owner(), nextOwner, "owner must transfer");
+        assertEq(zkVerifier.pendingOwner(), address(0), "pendingOwner must clear");
+    }
+
+    function testFuzz_zk_journal_dirty_padding_always_reverts(uint8 wordSelector, uint8 byteOffset, uint8 nonZeroByte) public view {
+        vm.assume(nonZeroByte != 0);
+        uint256 sel = uint256(wordSelector) % 6;
+        uint256 pos;
+        if (sel == 0) {
+            pos = uint256(byteOffset) % 24;
+        } else if (sel == 1) {
+            pos = 32 + (uint256(byteOffset) % 12);
+        } else if (sel == 2) {
+            pos = 160 + (uint256(byteOffset) % 12);
+        } else if (sel == 3) {
+            pos = 192 + (uint256(byteOffset) % 12);
+        } else if (sel == 4) {
+            pos = 224 + (uint256(byteOffset) % 16);
+        } else {
+            pos = 256 + (uint256(byteOffset) % 24);
+        }
+
+        bytes memory dirtyBurn = _encodeBurnJournal(
+            block.chainid,
+            address(locker),
+            SOURCE_INSTANCE,
+            GENESIS_ROOT,
+            keccak256("fuzz_dirty_pad"),
+            address(0),
+            address(0xBEEF05),
+            1 ether,
+            GENESIS_SLOT
+        );
+        dirtyBurn[pos] = bytes1(nonZeroByte);
+        bytes memory seal = risc0.expectedSeal(OUTBOUND_IMAGE_ID, sha256(dirtyBurn));
+        try zkVerifier.verifyOutboundBurn(seal, dirtyBurn) {
+            revert("dirty upper padding byte MUST revert");
+        } catch (bytes memory err) {
+            assertEq(uint256(uint32(bytes4(err))), uint256(uint32(MosooZkBurnVerifier.InvalidJournalPadding.selector)), "expected InvalidJournalPadding");
+        }
+    }
+
+    function testFuzz_state_journal_dirty_padding_always_reverts(uint8 wordSelector, uint8 byteOffset, uint8 nonZeroByte) public {
+        vm.assume(nonZeroByte != 0);
+        uint256 sel = uint256(wordSelector) % 4;
+        uint256 pos;
+        if (sel == 0) {
+            pos = uint256(byteOffset) % 24;
+        } else if (sel == 1) {
+            pos = 32 + (uint256(byteOffset) % 12);
+        } else if (sel == 2) {
+            pos = 160 + (uint256(byteOffset) % 24);
+        } else {
+            pos = 192 + (uint256(byteOffset) % 24);
+        }
+
+        bytes memory dirtyState = _encodeStateJournal(
+            block.chainid,
+            address(zkVerifier),
+            SOURCE_INSTANCE,
+            GENESIS_ROOT,
+            keccak256("fuzz_state_root"),
+            GENESIS_SLOT,
+            GENESIS_SLOT + 1
+        );
+        dirtyState[pos] = bytes1(nonZeroByte);
+        bytes memory seal = risc0.expectedSeal(STATE_IMAGE_ID, sha256(dirtyState));
+        try zkVerifier.advanceLezStateRootWithProof(seal, dirtyState) {
+            revert("dirty state journal padding byte MUST revert");
+        } catch (bytes memory err) {
+            assertEq(uint256(uint32(bytes4(err))), uint256(uint32(MosooZkBurnVerifier.InvalidJournalPadding.selector)), "expected state InvalidJournalPadding");
+        }
     }
 }

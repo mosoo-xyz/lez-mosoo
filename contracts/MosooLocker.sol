@@ -32,7 +32,7 @@ contract MosooLocker {
     address public attesterAuthority;
     address public pendingAttesterAuthority;
     uint256 public authorityTimelockUnlock;
-    uint256 private constant AUTHORITY_CHANGE_DELAY = 1 days;
+    uint256 private constant AUTHORITY_CHANGE_DELAY = 2 days;
 
     /// @notice Multi-signer attester committee membership and M-of-N threshold quorum
     mapping(address => bool) public isAttester;
@@ -62,11 +62,9 @@ contract MosooLocker {
     bool public tokenAllowlistEnabled;
     mapping(address => bool) public isTokenAllowed;
 
-    /// @notice Migration & isolation switch for legacy V1 withdrawal routes lacking sourceInstance binding (Finding 5)
-    bool public legacyRoutesEnabled = false;
-
-    /// @notice Irreversible killswitch permanently retiring legacy V1 withdrawal routes (Finding 4 / P2)
-    bool public legacyRoutesPermanentlyDisabled = false;
+    /// @notice Migration switch status (V1 legacy routes lacking sourceInstance are permanently retired in v5)
+    bool public constant legacyRoutesEnabled = false;
+    bool public constant legacyRoutesPermanentlyDisabled = true;
 
     // --- Rate Limiting & Timelock Defense-in-Depth ---
 
@@ -144,18 +142,14 @@ contract MosooLocker {
 
     /// @notice Permanently bound RISC Zero proof-based outbound burn verifier (RFP-022 trustless unlock path)
     address public zkBurnVerifier;
+    /// @notice Irreversible killswitch retiring attester-signed outbound unlocks in favor of ZK proofs only
+    bool public zkOnlyMode;
+    /// @notice Per-asset emergency pause (`address(0)` for native ETH, token address for ERC-20)
+    mapping(address => bool) public isTokenPaused;
 
     // --- EIP-712 Domain Separation ---
     bytes32 private constant EIP712_DOMAIN_TYPEHASH = keccak256(
         "EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"
-    );
-
-    bytes32 public constant BURN_ETH_TYPEHASH = keccak256(
-        "BurnETH(bytes32 burnId,address recipient,uint256 amount,bytes32 lezOwner,uint64 burnNonce,uint64 lezSlot)"
-    );
-
-    bytes32 private constant BURN_ERC20_TYPEHASH = keccak256(
-        "BurnERC20(bytes32 burnId,address token,address recipient,uint256 amount,bytes32 lezOwner,uint64 burnNonce,uint64 lezSlot)"
     );
 
     // --- V2 Cross-Instance Domain-Separated Typehashes ---
@@ -204,6 +198,8 @@ contract MosooLocker {
     bool public shieldedDepositsOnly;
     bool public strictFixedDenominationMode;
     mapping(uint256 => bool) public isStandardDenomination;
+    mapping(address => mapping(uint256 => bool)) public isAssetDenomination;
+    address private pendingDenomAsset;
 
     // --- Events ---
 
@@ -237,6 +233,7 @@ contract MosooLocker {
     event ShieldedDepositsOnlyToggled(bool enabled);
     event StrictDenominationModeToggled(bool enabled);
     event StandardDenominationUpdated(uint256 denomination, bool allowed);
+    event AssetDenominationUpdated(address indexed asset, uint256 denomination, bool allowed);
 
     event UnlockedShieldedETH(
         bytes32 indexed burnNullifier,
@@ -291,10 +288,12 @@ contract MosooLocker {
     event DailyLimitETHChangeProposed(uint256 currentLimit, uint256 proposedLimit, uint256 unlockTimestamp);
     event DailyLimitERC20ChangeProposed(address indexed token, uint256 currentLimit, uint256 proposedLimit, uint256 unlockTimestamp);
     event PendingGovernanceCancelled(string action, address indexed cancelledBy);
-    event LegacyRoutesToggled(bool enabled);
-    event LegacyRoutesPermanentlyRetired();
     event ZkBurnVerifierUpdated(address indexed oldVerifier, address indexed newVerifier);
-    event ZkBurnVerifierChangeProposed(address indexed currentVerifier, address indexed proposedVerifier, uint256 unlockTimestamp);
+    event ZkOnlyModeEnabled(address indexed by);
+    event TokenPausedStateChanged(address indexed token, bool isPaused);
+    event TokenAllowedChangeProposed(address indexed token, bool allowed, uint256 unlockTimestamp);
+    event PrivacyFlagDisableProposed(uint8 indexed flagType, uint256 unlockTimestamp);
+    event AssetDenominationChangeProposed(address indexed asset, uint256 denomination, bool allowed, uint256 unlockTimestamp);
     event ShieldedZkProofUnlocked(bytes32 indexed burnNullifier, address indexed assetToken, address indexed recipient, uint256 amount);
 
     // --- Errors ---
@@ -320,7 +319,6 @@ contract MosooLocker {
     error LargeWithdrawalPending(uint256 unlockTimestamp);
     error NoQueuedWithdrawal();
     error InvalidQuorum();
-    error DuplicateOrUnorderedAttesterSignature();
     error AttesterAlreadyExists();
     error AlreadyCommissioned();
     error AttesterNotFound();
@@ -329,8 +327,6 @@ contract MosooLocker {
     error DirectGovernanceDeprecated();
     error InvalidGuardian();
     error GuardianMustNotBeOwner();
-    error LegacyRoutesDisabled();
-    error LegacyRoutesArePermanentlyRetired();
     error AmountExceedsUint192();
     error ZeroCommitment();
     error CommitmentAlreadyExists();
@@ -343,6 +339,8 @@ contract MosooLocker {
     error PrivacySettingLocked();
     error ZkBurnVerifierNotConfigured();
     error VerifierAlreadyConfigured();
+    error ZkOnlyModeActive();
+    error TokenPaused();
 
     // --- Modifiers ---
 
@@ -457,15 +455,29 @@ contract MosooLocker {
             emit ZkBurnVerifierUpdated(address(0), _initialZkBurnVerifier);
         }
 
-        // Finding M-05 hardening: Configure explicit default daily caps for registered canonical testnet tokens
-        address sepoliaUSDC = 0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238;
-        address sepoliaUSDT = 0x7169D38820dfd117C3FA1f22a697dBA58d90BA06;
-        isTokenAllowed[sepoliaUSDC] = true;
-        isTokenAllowed[sepoliaUSDT] = true;
-        dailyWithdrawalLimitERC20[sepoliaUSDC] = 50_000 * 10**6; // 50,000 USDC per 24h
-        dailyWithdrawalLimitERC20[sepoliaUSDT] = 50_000 * 10**6; // 50,000 USDT per 24h
-        largeWithdrawalThresholdERC20[sepoliaUSDC] = 10_000 * 10**6; // 10,000 USDC mandatory 24h queue
-        largeWithdrawalThresholdERC20[sepoliaUSDT] = 10_000 * 10**6; // 10,000 USDT mandatory 24h queue
+        // Hardcoded Sepolia token defaults apply only on Ethereum Sepolia (`chainid == 11155111`)
+        if (block.chainid == 11155111) {
+            address sepoliaUSDC = 0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238;
+            address sepoliaUSDT = 0x7169D38820dfd117C3FA1f22a697dBA58d90BA06;
+            isTokenAllowed[sepoliaUSDC] = true;
+            isTokenAllowed[sepoliaUSDT] = true;
+            dailyWithdrawalLimitERC20[sepoliaUSDC] = 50_000 * 10**6; // 50,000 USDC per 24h
+            dailyWithdrawalLimitERC20[sepoliaUSDT] = 50_000 * 10**6; // 50,000 USDT per 24h
+            largeWithdrawalThresholdERC20[sepoliaUSDC] = 10_000 * 10**6; // 10,000 USDC mandatory 24h queue
+            largeWithdrawalThresholdERC20[sepoliaUSDT] = 10_000 * 10**6; // 10,000 USDT mandatory 24h queue
+            isAssetDenomination[sepoliaUSDC][50 * 10**6] = true;
+            isAssetDenomination[sepoliaUSDC][100 * 10**6] = true;
+            isAssetDenomination[sepoliaUSDC][1_000 * 10**6] = true;
+            isAssetDenomination[sepoliaUSDC][10_000 * 10**6] = true;
+            isAssetDenomination[sepoliaUSDT][50 * 10**6] = true;
+            isAssetDenomination[sepoliaUSDT][100 * 10**6] = true;
+            isAssetDenomination[sepoliaUSDT][1_000 * 10**6] = true;
+            isAssetDenomination[sepoliaUSDT][10_000 * 10**6] = true;
+            emit DailyWithdrawalLimitUpdatedERC20(sepoliaUSDC, 0, 50_000 * 10**6);
+            emit DailyWithdrawalLimitUpdatedERC20(sepoliaUSDT, 0, 50_000 * 10**6);
+            emit LargeWithdrawalThresholdERC20Updated(sepoliaUSDC, 0, 10_000 * 10**6);
+            emit LargeWithdrawalThresholdERC20Updated(sepoliaUSDT, 0, 10_000 * 10**6);
+        }
 
         // Initialize Depth-20 incremental commitment Merkle tree zeros (RFP-022 shielded pool)
         bytes32 currentZero = EMPTY_LEAF_HASH;
@@ -476,11 +488,11 @@ contract MosooLocker {
         currentCommitmentRoot = currentZero;
         knownDepositRoots[currentZero] = true;
 
-        // Pre-register standard fixed denominations for RFP-022 amount-uniformity pools
-        isStandardDenomination[0.01 ether] = true;
-        isStandardDenomination[0.1 ether] = true;
-        isStandardDenomination[1 ether] = true;
-        isStandardDenomination[10 ether] = true;
+        // Pre-register standard fixed denominations for RFP-022 ETH amount-uniformity pools
+        _setDenomination(address(0), 0.01 ether, true);
+        _setDenomination(address(0), 0.1 ether, true);
+        _setDenomination(address(0), 1 ether, true);
+        _setDenomination(address(0), 10 ether, true);
 
         _status = _NOT_ENTERED;
         emit OwnershipTransferred(address(0), msg.sender);
@@ -490,10 +502,6 @@ contract MosooLocker {
         emit QuorumUpdated(0, 1);
         emit TokenAllowlistToggled(true);
         emit DailyWithdrawalLimitUpdatedETH(0, 100 ether);
-        emit DailyWithdrawalLimitUpdatedERC20(sepoliaUSDC, 0, 50_000 * 10**6);
-        emit DailyWithdrawalLimitUpdatedERC20(sepoliaUSDT, 0, 50_000 * 10**6);
-        emit LargeWithdrawalThresholdERC20Updated(sepoliaUSDC, 0, 10_000 * 10**6);
-        emit LargeWithdrawalThresholdERC20Updated(sepoliaUSDT, 0, 10_000 * 10**6);
     }
 
     // --- Deposit Functions (ETH -> LEZ) ---
@@ -511,6 +519,7 @@ contract MosooLocker {
         returns (uint64 nonce)
     {
         if (shieldedDepositsOnly) revert ShieldedDepositsOnlyActive();
+        if (isTokenPaused[address(0)]) revert TokenPaused();
         if (msg.value == 0) revert ZeroAmount();
         if (lezRecipient == bytes32(0)) revert ZeroAddress();
 
@@ -536,9 +545,10 @@ contract MosooLocker {
         nonReentrant
         returns (uint32 leafIndex, bytes32 newRoot)
     {
+        if (isTokenPaused[address(0)]) revert TokenPaused();
         if (msg.value == 0) revert ZeroAmount();
-        if (commitment == bytes32(0)) revert ZeroCommitment();
-        if (strictFixedDenominationMode && !isStandardDenomination[msg.value]) {
+        if (commitment == bytes32(0) || commitment == EMPTY_LEAF_HASH) revert ZeroCommitment();
+        if (strictFixedDenominationMode && !isAssetDenomination[address(0)][msg.value]) {
             revert InvalidDenomination(msg.value);
         }
 
@@ -591,9 +601,9 @@ contract MosooLocker {
         nonReentrant
         returns (uint32 leafIndex, bytes32 newRoot)
     {
-        if (commitment == bytes32(0)) revert ZeroCommitment();
+        if (commitment == bytes32(0) || commitment == EMPTY_LEAF_HASH) revert ZeroCommitment();
         uint256 actualAmount = _pullERC20Deposit(token, amount);
-        if (strictFixedDenominationMode && !isStandardDenomination[actualAmount]) {
+        if (strictFixedDenominationMode && !isAssetDenomination[token][actualAmount]) {
             revert InvalidDenomination(actualAmount);
         }
 
@@ -610,6 +620,7 @@ contract MosooLocker {
         if (amount == 0) revert ZeroAmount();
         _requireNonZero(token);
         if (token.code.length == 0) revert ZeroAddress();
+        if (isTokenPaused[token]) revert TokenPaused();
         if (tokenAllowlistEnabled && !isTokenAllowed[token]) revert TokenNotAllowed();
 
         uint256 balanceBefore = _getTokenBalance(token, address(this));
@@ -625,6 +636,7 @@ contract MosooLocker {
     }
 
     function emptyHashAtLevel(uint32 level) public pure returns (bytes32) {
+        if (level > MERKLE_TREE_DEPTH) revert MerkleTreeFull();
         bytes32 zeroHash = EMPTY_LEAF_HASH;
         for (uint32 i = 0; i < level; i++) {
             zeroHash = _hashPair(zeroHash, zeroHash);
@@ -697,45 +709,6 @@ contract MosooLocker {
 
     // --- Unlock Functions (LEZ -> ETH) ---
 
-    /**
-     * @notice Release locked native ETH back to an Ethereum address upon verifiable burn on LEZ.
-     * @dev Outbound settlement verifies EIP-712 signature from authorized attesterAuthority.
-     *      Hardened with rolling daily withdrawal volume caps and mandatory 24h timelock queue for amounts >= 10 ETH.
-     * @param burnId The cryptographic identifier of the burn receipt on LEZ.
-     * @param amount The amount of ETH (in wei) to unlock.
-     * @param recipient The Ethereum recipient address receiving the unlocked ETH.
-     * @param lezOwner The LEZ account that performed the burn.
-     * @param burnNonce The sequential burn counter from the LEZ bridge.
-     * @param lezSlot The LEZ block/slot height at which the burn occurred.
-     * @param attestationSignature Cryptographic signature from the attester authority (EIP-712 witness attestation).
-     */
-    function unlockETH(
-        bytes32 burnId,
-        uint256 amount,
-        address payable recipient,
-        bytes32 lezOwner,
-        uint64 burnNonce,
-        uint64 lezSlot,
-        bytes calldata attestationSignature
-    ) external whenNotPaused nonReentrant {
-        _requireBurnSig(_prepareETHUnlock(burnId, bytes32(0), false, amount, recipient, lezOwner, burnNonce, lezSlot, false), attestationSignature);
-        _settleETHUnlock(burnId, bytes32(0), recipient, amount, lezSlot, false);
-    }
-
-    function unlockERC20(
-        bytes32 burnId,
-        address token,
-        uint256 amount,
-        address recipient,
-        bytes32 lezOwner,
-        uint64 burnNonce,
-        uint64 lezSlot,
-        bytes calldata attestationSignature
-    ) external whenNotPaused nonReentrant {
-        _requireBurnSig(_prepareERC20Unlock(burnId, bytes32(0), false, token, amount, recipient, lezOwner, burnNonce, lezSlot, false), attestationSignature);
-        _settleERC20Unlock(burnId, bytes32(0), token, recipient, amount, lezSlot, false);
-    }
-
     function unlockETHWithInstance(
         bytes32 burnId,
         bytes32 sourceInstance,
@@ -746,7 +719,7 @@ contract MosooLocker {
         uint64 lezSlot,
         bytes calldata attestationSignature
     ) external whenNotPaused nonReentrant {
-        _requireBurnSig(_prepareETHUnlock(burnId, sourceInstance, true, amount, recipient, lezOwner, burnNonce, lezSlot, false), attestationSignature);
+        _requireBurnSig(_prepareETHUnlock(burnId, sourceInstance, amount, recipient, lezOwner, burnNonce, lezSlot), attestationSignature);
         _settleETHUnlock(burnId, sourceInstance, recipient, amount, lezSlot, false);
     }
 
@@ -761,7 +734,7 @@ contract MosooLocker {
         uint64 lezSlot,
         bytes calldata attestationSignature
     ) external whenNotPaused nonReentrant {
-        _requireBurnSig(_prepareERC20Unlock(burnId, sourceInstance, true, token, amount, recipient, lezOwner, burnNonce, lezSlot, false), attestationSignature);
+        _requireBurnSig(_prepareERC20Unlock(burnId, sourceInstance, token, amount, recipient, lezOwner, burnNonce, lezSlot), attestationSignature);
         _settleERC20Unlock(burnId, sourceInstance, token, recipient, amount, lezSlot, false);
     }
 
@@ -775,7 +748,7 @@ contract MosooLocker {
         uint64 lezSlot,
         bytes[] calldata signatures
     ) external whenNotPaused nonReentrant {
-        _requireQuorumSig(_prepareETHUnlock(burnId, sourceInstance, true, amount, recipient, lezOwner, burnNonce, lezSlot, true), signatures);
+        _requireQuorumSig(_prepareETHUnlock(burnId, sourceInstance, amount, recipient, lezOwner, burnNonce, lezSlot), signatures);
         _settleETHUnlock(burnId, sourceInstance, recipient, amount, lezSlot, false);
     }
 
@@ -790,7 +763,7 @@ contract MosooLocker {
         uint64 lezSlot,
         bytes[] calldata signatures
     ) external whenNotPaused nonReentrant {
-        _requireQuorumSig(_prepareERC20Unlock(burnId, sourceInstance, true, token, amount, recipient, lezOwner, burnNonce, lezSlot, true), signatures);
+        _requireQuorumSig(_prepareERC20Unlock(burnId, sourceInstance, token, amount, recipient, lezOwner, burnNonce, lezSlot), signatures);
         _settleERC20Unlock(burnId, sourceInstance, token, recipient, amount, lezSlot, false);
     }
 
@@ -888,10 +861,12 @@ contract MosooLocker {
     }
 
     function _requireBurnSig(bytes32 structHash, bytes calldata sig) internal view {
+        if (zkOnlyMode) revert ZkOnlyModeActive();
         if (!_verifyBurnSignature(structHash, sig)) revert InvalidBurnProof();
     }
 
     function _requireQuorumSig(bytes32 structHash, bytes[] calldata sigs) internal view {
+        if (zkOnlyMode) revert ZkOnlyModeActive();
         if (!_verifyQuorumSignatures(structHash, sigs)) revert InvalidBurnProof();
     }
 
@@ -899,115 +874,77 @@ contract MosooLocker {
         bytes32 structHash,
         bytes[] calldata signatures
     ) internal view returns (bool) {
+        if (zkOnlyMode) revert ZkOnlyModeActive();
         if (signatures.length == 1 && requiredQuorum == 1) {
             return _verifyBurnSignature(structHash, signatures[0]);
         }
         return _verifyQuorumSignatures(structHash, signatures);
     }
 
-    function unlockETHWithQuorum(
-        bytes32 burnId,
-        address payable recipient,
-        uint256 amount,
-        bytes32 lezOwner,
-        uint64 burnNonce,
-        uint64 lezSlot,
-        bytes[] calldata signatures
-    ) external whenNotPaused nonReentrant {
-        _requireQuorumSig(_prepareETHUnlock(burnId, bytes32(0), false, amount, recipient, lezOwner, burnNonce, lezSlot, true), signatures);
-        _settleETHUnlock(burnId, bytes32(0), recipient, amount, lezSlot, false);
-    }
-
-    /**
-     * @notice Release locked ERC-20 tokens back to an Ethereum recipient with M-of-N multi-signer committee attestation.
-     */
-    function unlockERC20WithQuorum(
-        bytes32 burnId,
-        address token,
-        uint256 amount,
-        address recipient,
-        bytes32 lezOwner,
-        uint64 burnNonce,
-        uint64 lezSlot,
-        bytes[] calldata signatures
-    ) external whenNotPaused nonReentrant {
-        _requireQuorumSig(_prepareERC20Unlock(burnId, bytes32(0), false, token, amount, recipient, lezOwner, burnNonce, lezSlot, true), signatures);
-        _settleERC20Unlock(burnId, bytes32(0), token, recipient, amount, lezSlot, false);
+    function _validateBaseUnlock(bytes32 burnId, address asset, uint256 amount, address recipient) internal view {
+        if (amount == 0) revert ZeroAmount();
+        _requireNonZero(recipient);
+        if (recipient == address(this)) revert Unauthorized();
+        if (isTokenPaused[asset]) revert TokenPaused();
+        if (executedBurns[burnId]) revert BurnAlreadyExecuted();
+        if (cancelledBurns[burnId]) revert BurnCancelled();
     }
 
     function _validateETHUnlock(bytes32 burnId, uint256 amount, address recipient) internal view {
-        if (amount == 0) revert ZeroAmount();
-        _requireNonZero(recipient);
-        if (executedBurns[burnId]) revert BurnAlreadyExecuted();
-        if (cancelledBurns[burnId]) revert BurnCancelled();
+        _validateBaseUnlock(burnId, address(0), amount, recipient);
         if (totalLockedETH < amount || address(this).balance < amount) revert InsufficientLockedETH();
     }
 
     function _validateERC20Unlock(bytes32 burnId, address token, uint256 amount, address recipient) internal view {
-        if (amount == 0) revert ZeroAmount();
         _requireNonZero(token);
-        _requireNonZero(recipient);
         if (token.code.length == 0) revert ZeroAddress();
-        if (executedBurns[burnId]) revert BurnAlreadyExecuted();
-        if (cancelledBurns[burnId]) revert BurnCancelled();
+        _validateBaseUnlock(burnId, token, amount, recipient);
         if (totalLockedERC20[token] < amount) revert InsufficientLockedERC20();
     }
 
-    function _requireV2OrLegacy(bool isV2, bytes32 sourceInstance, bool isQuorum) internal view {
-        if (isV2) {
-            if (sourceInstance == bytes32(0)) revert InvalidSourceInstance();
-        } else if (!legacyRoutesEnabled || (!isQuorum && isCommissioned())) {
-            revert LegacyRoutesDisabled();
-        }
+    function _requireSourceInstance(bytes32 sourceInstance) internal pure {
+        if (sourceInstance == bytes32(0)) revert InvalidSourceInstance();
     }
 
     function _prepareETHUnlock(
         bytes32 burnId,
         bytes32 sourceInstance,
-        bool isV2,
         uint256 amount,
         address payable recipient,
         bytes32 lezOwner,
         uint64 burnNonce,
-        uint64 lezSlot,
-        bool isQuorum
+        uint64 lezSlot
     ) internal view returns (bytes32 structHash) {
-        _requireV2OrLegacy(isV2, sourceInstance, isQuorum);
+        _requireSourceInstance(sourceInstance);
         _validateETHUnlock(burnId, amount, recipient);
 
-        bytes32 expectedBurnId = isV2
-            ? keccak256(abi.encodePacked("mosoo_burn_v2", block.chainid, sourceInstance, lezOwner, recipient, amount, burnNonce, lezSlot))
-            : keccak256(abi.encodePacked("mosoo_burn_v1", block.chainid, lezOwner, recipient, amount, burnNonce, lezSlot));
+        bytes32 expectedBurnId = keccak256(
+            abi.encodePacked("mosoo_burn_v2", block.chainid, sourceInstance, lezOwner, recipient, amount, burnNonce, lezSlot)
+        );
         if (burnId != expectedBurnId) revert InvalidBurnProof();
 
-        structHash = isV2
-            ? keccak256(abi.encode(BURN_ETH_V2_TYPEHASH, burnId, sourceInstance, recipient, amount, lezOwner, burnNonce, lezSlot))
-            : keccak256(abi.encode(BURN_ETH_TYPEHASH, burnId, recipient, amount, lezOwner, burnNonce, lezSlot));
+        structHash = keccak256(abi.encode(BURN_ETH_V2_TYPEHASH, burnId, sourceInstance, recipient, amount, lezOwner, burnNonce, lezSlot));
     }
 
     function _prepareERC20Unlock(
         bytes32 burnId,
         bytes32 sourceInstance,
-        bool isV2,
         address token,
         uint256 amount,
         address recipient,
         bytes32 lezOwner,
         uint64 burnNonce,
-        uint64 lezSlot,
-        bool isQuorum
+        uint64 lezSlot
     ) internal view returns (bytes32 structHash) {
-        _requireV2OrLegacy(isV2, sourceInstance, isQuorum);
+        _requireSourceInstance(sourceInstance);
         _validateERC20Unlock(burnId, token, amount, recipient);
 
-        bytes32 expectedBurnId = isV2
-            ? keccak256(abi.encodePacked("mosoo_burn_erc20_v2", block.chainid, sourceInstance, token, lezOwner, recipient, amount, burnNonce, lezSlot))
-            : keccak256(abi.encodePacked("mosoo_burn_erc20_v1", block.chainid, token, lezOwner, recipient, amount, burnNonce, lezSlot));
+        bytes32 expectedBurnId = keccak256(
+            abi.encodePacked("mosoo_burn_erc20_v2", block.chainid, sourceInstance, token, lezOwner, recipient, amount, burnNonce, lezSlot)
+        );
         if (burnId != expectedBurnId) revert InvalidBurnProof();
 
-        structHash = isV2
-            ? keccak256(abi.encode(BURN_ERC20_V2_TYPEHASH, burnId, sourceInstance, token, recipient, amount, lezOwner, burnNonce, lezSlot))
-            : keccak256(abi.encode(BURN_ERC20_TYPEHASH, burnId, token, recipient, amount, lezOwner, burnNonce, lezSlot));
+        structHash = keccak256(abi.encode(BURN_ERC20_V2_TYPEHASH, burnId, sourceInstance, token, recipient, amount, lezOwner, burnNonce, lezSlot));
     }
 
     function _settleETHUnlock(
@@ -1198,7 +1135,8 @@ contract MosooLocker {
         uint256 threshold
     ) internal returns (bool queued) {
         uint256 unlockTime = queuedWithdrawalUnlockTime[burnId];
-        if (unlockTime == 0 && (threshold == 0 || amount < threshold)) {
+        bool unconfiguredCommissionedErc20 = asset != address(0) && productionCommissioned && threshold == 0;
+        if (unlockTime == 0 && !unconfiguredCommissionedErc20 && (threshold == 0 || amount < threshold)) {
             return false;
         }
         bytes32 payloadHash = keccak256(
@@ -1419,7 +1357,7 @@ contract MosooLocker {
     function _callOptionalReturn(address token, bytes memory data) internal {
         if (token.code.length == 0) revert ZeroAddress();
         (bool success, bytes memory returnData) = token.call(data);
-        if (!success || (returnData.length != 0 && !abi.decode(returnData, (bool)))) {
+        if (!success || (returnData.length != 0 && (returnData.length < 32 || !abi.decode(returnData, (bool))))) {
             revert ERC20TransferFailed();
         }
     }
@@ -1483,9 +1421,11 @@ contract MosooLocker {
         if (oldAuthority != newAuthority) {
             if (isAttester[oldAuthority]) {
                 isAttester[oldAuthority] = false;
+                emit AttesterRemoved(oldAuthority);
             }
             if (!isAttester[newAuthority]) {
                 isAttester[newAuthority] = true;
+                emit AttesterAdded(newAuthority);
             }
             attesterCount = newAttesterCount;
         }
@@ -1605,6 +1545,7 @@ contract MosooLocker {
             tokenAllowedTimelockUnlock = 0;
             action = "tokenAllowed";
         } else if (actionType == 11) {
+            pendingDenomAsset = address(0);
             pendingDenomAmount = 0;
             pendingDenomAllowed = false;
             denomTimelockUnlock = 0;
@@ -1631,6 +1572,14 @@ contract MosooLocker {
         if (_verifier == address(0) || _verifier.code.length == 0) revert ZeroAddress();
         zkBurnVerifier = _verifier;
         emit ZkBurnVerifierUpdated(address(0), _verifier);
+    }
+
+    /// @notice Permanently disable all attester-signed outbound unlock routes, enforcing Groth16 ZK proofs only (RFP-022).
+    function enableZkOnlyMode() external onlyOwner {
+        if (!isCommissioned()) revert InvalidQuorum();
+        if (zkBurnVerifier == address(0)) revert ZkBurnVerifierNotConfigured();
+        zkOnlyMode = true;
+        emit ZkOnlyModeEnabled(msg.sender);
     }
 
     function cancelPendingGovernanceERC20(address token) external {
@@ -1669,6 +1618,7 @@ contract MosooLocker {
         pendingTokenAllowedAddr = token;
         pendingTokenAllowedFlag = allowed;
         tokenAllowedTimelockUnlock = _govUnlock();
+        emit TokenAllowedChangeProposed(token, allowed, tokenAllowedTimelockUnlock);
     }
 
     function executeTokenAllowed() external onlyOwner {
@@ -1682,28 +1632,7 @@ contract MosooLocker {
         emit TokenAllowedStatusUpdated(token, allowed);
     }
 
-    /// @notice Governance control to enable or disable legacy V1 withdrawal routes (blocked once commissioned)
-    function setLegacyRoutesEnabled(bool enabled) external onlyOwner {
-        if (enabled && (legacyRoutesPermanentlyDisabled || productionCommissioned)) {
-            revert LegacyRoutesArePermanentlyRetired();
-        }
-        legacyRoutesEnabled = enabled;
-        emit LegacyRoutesToggled(enabled);
-    }
 
-    /// @notice Emergency/migration shutdown to permanently cut off legacy V1 routes lacking source-instance binding
-    function disableLegacyRoutes() external onlyOwner {
-        legacyRoutesEnabled = false;
-        emit LegacyRoutesToggled(false);
-    }
-
-    /// @notice Irreversible killswitch permanently retiring legacy V1 withdrawal routes.
-    function permanentlyRetireLegacyRoutes() external onlyOwner {
-        legacyRoutesPermanentlyDisabled = true;
-        legacyRoutesEnabled = false;
-        emit LegacyRoutesPermanentlyRetired();
-        emit LegacyRoutesToggled(false);
-    }
 
     function setTokenAllowlistEnabled(bool enabled) external onlyOwner {
         if (!enabled) revert DirectGovernanceDeprecated();
@@ -1714,6 +1643,7 @@ contract MosooLocker {
     function proposeDisableTokenAllowlist() external onlyOwner {
         _requirePrivacyMutable(tokenAllowlistEnabled);
         disableAllowlistTimelockUnlock = _govUnlock();
+        emit PrivacyFlagDisableProposed(1, disableAllowlistTimelockUnlock);
     }
 
     function executeDisableTokenAllowlist() external onlyOwner {
@@ -1748,6 +1678,7 @@ contract MosooLocker {
     function proposeDisableShieldedDepositsOnly() external onlyOwner {
         _requirePrivacyMutable(shieldedDepositsOnly);
         disableShieldedOnlyTimelockUnlock = _govUnlock();
+        emit PrivacyFlagDisableProposed(2, disableShieldedOnlyTimelockUnlock);
     }
 
     function executeDisableShieldedDepositsOnly() external onlyOwner {
@@ -1766,6 +1697,7 @@ contract MosooLocker {
     function proposeDisableStrictDenominationMode() external onlyOwner {
         _requirePrivacyMutable(strictFixedDenominationMode);
         disableStrictDenomTimelockUnlock = _govUnlock();
+        emit PrivacyFlagDisableProposed(3, disableStrictDenomTimelockUnlock);
     }
 
     function executeDisableStrictDenominationMode() external onlyOwner {
@@ -1776,29 +1708,63 @@ contract MosooLocker {
         emit StrictDenominationModeToggled(false);
     }
 
+    function _setDenomination(address asset, uint256 denomination, bool allowed) internal {
+        isAssetDenomination[asset][denomination] = allowed;
+        if (asset == address(0)) {
+            isStandardDenomination[denomination] = allowed;
+            emit StandardDenominationUpdated(denomination, allowed);
+        }
+        emit AssetDenominationUpdated(asset, denomination, allowed);
+    }
+
     function setStandardDenomination(uint256 denomination, bool allowed) external onlyOwner {
         _requirePreCommissioned();
         if (denomination == 0) revert ZeroAmount();
-        isStandardDenomination[denomination] = allowed;
-        emit StandardDenominationUpdated(denomination, allowed);
+        _setDenomination(address(0), denomination, allowed);
+    }
+
+    function setAssetDenomination(address asset, uint256 denomination, bool allowed) external onlyOwner {
+        _requirePreCommissioned();
+        if (denomination == 0) revert ZeroAmount();
+        _setDenomination(asset, denomination, allowed);
     }
 
     function proposeStandardDenomination(uint256 denomination, bool allowed) external onlyOwner {
+        proposeAssetDenomination(address(0), denomination, allowed);
+    }
+
+    function proposeAssetDenomination(address asset, uint256 denomination, bool allowed) public onlyOwner {
         if (denomination == 0) revert ZeroAmount();
+        pendingDenomAsset = asset;
         pendingDenomAmount = denomination;
         pendingDenomAllowed = allowed;
         denomTimelockUnlock = _govUnlock();
+        emit AssetDenominationChangeProposed(asset, denomination, allowed, denomTimelockUnlock);
     }
 
     function executeStandardDenomination() external onlyOwner {
         _requireTimelock(denomTimelockUnlock);
+        address asset = pendingDenomAsset;
         uint256 denomination = pendingDenomAmount;
         bool allowed = pendingDenomAllowed;
+        pendingDenomAsset = address(0);
         pendingDenomAmount = 0;
         pendingDenomAllowed = false;
         denomTimelockUnlock = 0;
-        isStandardDenomination[denomination] = allowed;
-        emit StandardDenominationUpdated(denomination, allowed);
+        _setDenomination(asset, denomination, allowed);
+    }
+
+    /// @notice Guardian/owner per-token emergency pause (`address(0)` for native ETH, token address for ERC-20).
+    function emergencyPauseToken(address token) external {
+        _checkOwnerOrGuardian();
+        isTokenPaused[token] = true;
+        emit TokenPausedStateChanged(token, true);
+    }
+
+    /// @notice Owner control to pause or unpause a specific asset (`address(0)` for ETH, token address for ERC-20).
+    function setTokenPaused(address token, bool _paused) external onlyOwner {
+        isTokenPaused[token] = _paused;
+        emit TokenPausedStateChanged(token, _paused);
     }
 
     function proposeGuardian(address _newGuardian) external onlyOwner {
