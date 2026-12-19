@@ -27,7 +27,7 @@ alloy-rlp        = "0.3"
 nybbles          = "0.2"
 
 # Ethereum JSON-RPC client (daemon)
-alloy            = { version = "0.4", features = ["full"] }
+alloy            = { version = "0.4", default-features = false, features = ["signers", "signer-local"] }
 
 # Serialization
 serde            = { version = "1", features = ["derive"] }
