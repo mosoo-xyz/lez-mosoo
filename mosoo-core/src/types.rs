@@ -480,10 +480,16 @@ impl TrustedBridgeConfig {
         self.trusted_instances.get(&chain_id).copied()
     }
 
-    /// Returns true if candidate PDA is non-zero and matches the registered trusted light-client instance.
+    /// Returns true if candidate PDA is non-zero and matches either the primary trusted instance
+    /// or an entry in the multi-instance registry for the given chain ID.
     pub fn is_trusted_instance(&self, chain_id: u64, candidate: &[u8; 32]) -> bool {
         if *candidate == [0u8; 32] {
             return false;
+        }
+        if let Some(set) = self.trusted_instances_registry.get(&chain_id) {
+            if set.contains(candidate) {
+                return true;
+            }
         }
         self.trusted_instances.get(&chain_id) == Some(candidate)
     }
@@ -963,21 +969,24 @@ impl InstanceAccount {
     }
 
     /// Strictly authenticates this instance account against program-owned trusted bridge configuration,
-    /// checking both the canonical checkpoint anchor and canonical instance PDA.
+    /// checking both the canonical checkpoint anchor (or checkpoint registry) and registered instance PDAs.
     pub fn validate_authenticity_strict(
         &self,
         config: &TrustedBridgeConfig,
     ) -> Result<(), &'static str> {
         self.validate_authenticity()?;
-        if let Some(expected_checkpoint) = config.get_trusted_checkpoint(self.chain_id) {
-            if self.bootstrap_header_hash != expected_checkpoint {
-                return Err("Instance bootstrap_header_hash does not match canonical trusted checkpoint anchor");
-            }
+        let has_checkpoint = config.get_trusted_checkpoint(self.chain_id).is_some()
+            || config
+                .trusted_checkpoints_registry
+                .get(&self.chain_id)
+                .is_some_and(|s| !s.is_empty());
+        if has_checkpoint
+            && !config.is_trusted_checkpoint(self.chain_id, &self.bootstrap_header_hash)
+        {
+            return Err("Instance bootstrap_header_hash does not match trusted checkpoint anchor");
         }
-        if let Some(expected_instance) = config.get_trusted_instance(self.chain_id) {
-            if self.pda_address() != expected_instance {
-                return Err("Instance PDA address does not match trusted light-client instance");
-            }
+        if !config.is_trusted_or_unpinned(self.chain_id, &self.pda_address()) {
+            return Err("Instance PDA address does not match trusted light-client instance");
         }
         Ok(())
     }
@@ -1557,8 +1566,13 @@ pub struct RecoverInstanceArgs {
     pub current_network_slot: u64,
 }
 
+/// Maximum recursion depth accepted during Predicate deserialization (aligned with evaluator).
+pub const MAX_PREDICATE_DESERIALIZE_DEPTH: usize = 16;
+/// Maximum sub-clauses per `Predicate::All` / `Predicate::Any` node during deserialization.
+pub const MAX_PREDICATE_CLAUSES: usize = 256;
+
 /// A condition a consumer program wants to evaluate over verified Ethereum state.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub enum Predicate {
     /// Verified value equals `expected`.
     Equal { expected: [u8; 32] },
@@ -1570,6 +1584,213 @@ pub enum Predicate {
     All(Vec<Predicate>),
     /// At least one sub-predicate must hold (OR).
     Any(Vec<Predicate>),
+}
+
+impl<'de> Deserialize<'de> for Predicate {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        serde::de::DeserializeSeed::deserialize(PredicateSeed(0), deserializer)
+    }
+}
+
+struct PredicateSeed(usize);
+
+impl<'de> serde::de::DeserializeSeed<'de> for PredicateSeed {
+    type Value = Predicate;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Predicate, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        if self.0 > MAX_PREDICATE_DESERIALIZE_DEPTH {
+            return Err(serde::de::Error::custom(format!(
+                "predicate recursion depth exceeds maximum limit ({MAX_PREDICATE_DESERIALIZE_DEPTH})"
+            )));
+        }
+        deserializer.deserialize_enum(
+            "Predicate",
+            &["Equal", "AtLeast", "LessThan", "All", "Any"],
+            PredicateVisitor(self.0),
+        )
+    }
+}
+
+struct PredicateVecSeed(usize);
+
+impl<'de> serde::de::DeserializeSeed<'de> for PredicateVecSeed {
+    type Value = Vec<Predicate>;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Vec<Predicate>, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct SeqVisitor(usize);
+        impl<'de> serde::de::Visitor<'de> for SeqVisitor {
+            type Value = Vec<Predicate>;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a sequence of Predicate items")
+            }
+            fn visit_seq<A>(self, mut seq: A) -> Result<Vec<Predicate>, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let mut items =
+                    Vec::with_capacity(seq.size_hint().unwrap_or(0).min(MAX_PREDICATE_CLAUSES));
+                while let Some(item) = seq.next_element_seed(PredicateSeed(self.0))? {
+                    if items.len() >= MAX_PREDICATE_CLAUSES {
+                        return Err(serde::de::Error::custom(format!(
+                            "predicate clause count exceeds maximum ({MAX_PREDICATE_CLAUSES})"
+                        )));
+                    }
+                    items.push(item);
+                }
+                Ok(items)
+            }
+        }
+        deserializer.deserialize_seq(SeqVisitor(self.0))
+    }
+}
+
+fn deserialize_bytes32_struct_variant<'de, A>(
+    variant: A,
+    expected_fields: &'static [&'static str],
+) -> Result<[u8; 32], A::Error>
+where
+    A: serde::de::VariantAccess<'de>,
+{
+    let expected_key = expected_fields[0];
+    struct Bytes32FieldVisitor(&'static str);
+    impl<'de> serde::de::Visitor<'de> for Bytes32FieldVisitor {
+        type Value = [u8; 32];
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            write!(f, "struct variant containing `{}`", self.0)
+        }
+        fn visit_seq<S>(self, mut seq: S) -> Result<[u8; 32], S::Error>
+        where
+            S: serde::de::SeqAccess<'de>,
+        {
+            let val = seq
+                .next_element::<[u8; 32]>()?
+                .ok_or_else(|| serde::de::Error::invalid_length(0, &self))?;
+            if seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                return Err(serde::de::Error::invalid_length(2, &self));
+            }
+            Ok(val)
+        }
+        fn visit_map<M>(self, mut map: M) -> Result<[u8; 32], M::Error>
+        where
+            M: serde::de::MapAccess<'de>,
+        {
+            let mut val: Option<[u8; 32]> = None;
+            while let Some(k) = map.next_key::<String>()? {
+                if k == self.0 {
+                    if val.is_some() {
+                        return Err(serde::de::Error::duplicate_field(self.0));
+                    }
+                    val = Some(map.next_value()?);
+                } else {
+                    let _: serde::de::IgnoredAny = map.next_value()?;
+                }
+            }
+            val.ok_or_else(|| serde::de::Error::missing_field(self.0))
+        }
+    }
+    variant.struct_variant(expected_fields, Bytes32FieldVisitor(expected_key))
+}
+
+struct PredicateVisitor(usize);
+
+impl<'de> serde::de::Visitor<'de> for PredicateVisitor {
+    type Value = Predicate;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a Predicate enum variant")
+    }
+
+    fn visit_enum<A>(self, data: A) -> Result<Predicate, A::Error>
+    where
+        A: serde::de::EnumAccess<'de>,
+    {
+        enum VariantTag {
+            Equal,
+            AtLeast,
+            LessThan,
+            All,
+            Any,
+        }
+        struct TagVisitor;
+        impl<'de> serde::de::Visitor<'de> for TagVisitor {
+            type Value = VariantTag;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("Predicate variant identifier")
+            }
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<VariantTag, E> {
+                match v {
+                    0 => Ok(VariantTag::Equal),
+                    1 => Ok(VariantTag::AtLeast),
+                    2 => Ok(VariantTag::LessThan),
+                    3 => Ok(VariantTag::All),
+                    4 => Ok(VariantTag::Any),
+                    _ => Err(E::invalid_value(serde::de::Unexpected::Unsigned(v), &self)),
+                }
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<VariantTag, E> {
+                match v {
+                    "Equal" => Ok(VariantTag::Equal),
+                    "AtLeast" => Ok(VariantTag::AtLeast),
+                    "LessThan" => Ok(VariantTag::LessThan),
+                    "All" => Ok(VariantTag::All),
+                    "Any" => Ok(VariantTag::Any),
+                    _ => Err(E::unknown_variant(
+                        v,
+                        &["Equal", "AtLeast", "LessThan", "All", "Any"],
+                    )),
+                }
+            }
+            fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<VariantTag, E> {
+                let s = std::str::from_utf8(v)
+                    .map_err(|_| E::invalid_value(serde::de::Unexpected::Bytes(v), &self))?;
+                self.visit_str(s)
+            }
+        }
+        struct TagField;
+        impl<'de> serde::de::DeserializeSeed<'de> for TagField {
+            type Value = VariantTag;
+            fn deserialize<D>(self, deserializer: D) -> Result<VariantTag, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                deserializer.deserialize_identifier(TagVisitor)
+            }
+        }
+
+        let (tag, variant) = data.variant_seed(TagField)?;
+        match tag {
+            VariantTag::Equal => Ok(Predicate::Equal {
+                expected: deserialize_bytes32_struct_variant(variant, &["expected"])?,
+            }),
+            VariantTag::AtLeast => Ok(Predicate::AtLeast {
+                min: deserialize_bytes32_struct_variant(variant, &["min"])?,
+            }),
+            VariantTag::LessThan => Ok(Predicate::LessThan {
+                max: deserialize_bytes32_struct_variant(variant, &["max"])?,
+            }),
+            VariantTag::All => Ok(Predicate::All(
+                serde::de::VariantAccess::newtype_variant_seed(
+                    variant,
+                    PredicateVecSeed(self.0 + 1),
+                )?,
+            )),
+            VariantTag::Any => Ok(Predicate::Any(
+                serde::de::VariantAccess::newtype_variant_seed(
+                    variant,
+                    PredicateVecSeed(self.0 + 1),
+                )?,
+            )),
+        }
+    }
 }
 
 pub const PROOF_TYPE_ACCOUNT_BALANCE: u8 = 0;
@@ -2379,5 +2600,79 @@ mod tests {
         assert!(!cfg.is_trusted_shielded_locker(ETH_SEPOLIA_CHAIN_ID, &[0x99u8; 20]));
         assert!(!cfg
             .is_trusted_shielded_locker(ETH_MAINNET_CHAIN_ID, &CANONICAL_SEPOLIA_MOSOO_LOCKER_V4));
+    }
+
+    #[test]
+    fn test_predicate_json_deserialize_rejects_excessive_depth_and_clauses() {
+        let leaf = serde_json::to_string(&Predicate::Equal {
+            expected: [1u8; 32],
+        })
+        .unwrap();
+
+        // Depth == MAX_PREDICATE_DESERIALIZE_DEPTH (16) parses cleanly.
+        let mut depth_16 = leaf.clone();
+        for _ in 0..MAX_PREDICATE_DESERIALIZE_DEPTH {
+            depth_16 = format!("{{\"Any\":[{depth_16}]}}");
+        }
+        let parsed: Predicate =
+            serde_json::from_str(&depth_16).expect("depth 16 predicate must deserialize");
+        assert!(matches!(parsed, Predicate::Any(_)));
+
+        // Depth == MAX_PREDICATE_DESERIALIZE_DEPTH + 1 (17) is rejected cleanly.
+        let depth_17 = format!("{{\"Any\":[{depth_16}]}}");
+        assert!(serde_json::from_str::<Predicate>(&depth_17).is_err());
+
+        // Clause count exceeding MAX_PREDICATE_CLAUSES (256) is rejected cleanly.
+        let clauses = vec![leaf; MAX_PREDICATE_CLAUSES + 1].join(",");
+        let oversized_json = format!("{{\"All\":[{clauses}]}}");
+        assert!(serde_json::from_str::<Predicate>(&oversized_json).is_err());
+    }
+
+    #[test]
+    fn test_trusted_bridge_config_registry_instances_and_strict_checkpoints() {
+        let mut cfg = TrustedBridgeConfig::canonical();
+        let primary_id = [0x44u8; 32];
+        let secondary_id = [0x55u8; 32];
+        let primary_pda = derive_instance_pda(ETH_MAINNET_CHAIN_ID, &primary_id);
+        let secondary_pda = derive_instance_pda(ETH_MAINNET_CHAIN_ID, &secondary_id);
+        let secondary_ckpt = [0x66u8; 32];
+
+        assert!(cfg.register_trusted_instance_in_registry(ETH_MAINNET_CHAIN_ID, primary_pda));
+        assert!(cfg.register_trusted_instance_in_registry(ETH_MAINNET_CHAIN_ID, secondary_pda));
+        assert!(cfg.is_trusted_instance(ETH_MAINNET_CHAIN_ID, &primary_pda));
+        assert!(cfg.is_trusted_instance(ETH_MAINNET_CHAIN_ID, &secondary_pda));
+        assert!(!cfg.is_trusted_instance(ETH_MAINNET_CHAIN_ID, &[0u8; 32]));
+
+        assert!(cfg.register_trusted_checkpoint(ETH_MAINNET_CHAIN_ID, [0x11u8; 32]));
+        assert!(cfg.register_trusted_checkpoint(ETH_MAINNET_CHAIN_ID, secondary_ckpt));
+
+        let valid_secondary = InstanceAccount {
+            instance_id: secondary_id,
+            chain_id: ETH_MAINNET_CHAIN_ID,
+            current_header_hash: [2u8; 32],
+            current_state_root: [3u8; 32],
+            current_slot: 100,
+            current_sync_committee: SyncCommittee {
+                pubkeys: vec![vec![0u8; 48]; 512],
+                aggregate_pubkey: vec![0u8; 48],
+            },
+            next_sync_committee: None,
+            bootstrap_slot: 100,
+            bootstrap_header_hash: secondary_ckpt,
+            initialized: true,
+            current_execution_block_hash: [0u8; 32],
+            current_execution_state_root: [0u8; 32],
+            current_receipts_root: [0u8; 32],
+            network_config: None,
+        };
+        assert!(valid_secondary.validate_authenticity_strict(&cfg).is_ok());
+
+        let mut untrusted_ckpt = valid_secondary.clone();
+        untrusted_ckpt.bootstrap_header_hash = [0x99u8; 32];
+        assert!(untrusted_ckpt.validate_authenticity_strict(&cfg).is_err());
+
+        let mut untrusted_inst = valid_secondary;
+        untrusted_inst.instance_id = [0x88u8; 32];
+        assert!(untrusted_inst.validate_authenticity_strict(&cfg).is_err());
     }
 }

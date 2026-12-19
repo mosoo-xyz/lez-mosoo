@@ -71,6 +71,9 @@ pub fn aggregate_participating_pubkeys(
             }
             let pk = PublicKey::from_bytes(pk_vec)
                 .map_err(|e| MosooError::InvalidPublicKey(format!("validator {i}: {e:?}")))?;
+            pk.validate().map_err(|e| {
+                MosooError::InvalidPublicKey(format!("validator {i} subgroup check: {e:?}"))
+            })?;
             participating.push(pk);
         }
     }
@@ -82,12 +85,16 @@ pub fn aggregate_participating_pubkeys(
         });
     }
 
-    // Aggregate all participating pubkeys into a single G1 point.
+    // Aggregate all participating pubkeys into a single G1 point and verify non-infinity / G1 validity.
     let refs: Vec<&PublicKey> = participating.iter().collect();
     let agg =
         AggregatePublicKey::aggregate(&refs, false).map_err(|_| MosooError::AggregationFailed)?;
+    let agg_pk = agg.to_public_key();
+    agg_pk
+        .validate()
+        .map_err(|_| MosooError::AggregationFailed)?;
 
-    Ok(agg.to_public_key().to_bytes())
+    Ok(agg_pk.to_bytes())
 }
 
 /// Uncompressed affine G1 witness enabling zkVM-efficient sync-committee subset
@@ -140,9 +147,12 @@ fn parse_uncompressed_on_curve_p1(bytes: &[u8]) -> Result<blst::blst_p1_affine, 
         )));
     }
     unsafe {
-        if blst::blst_p1_affine_is_inf(&aff) || !blst::blst_p1_affine_on_curve(&aff) {
+        if blst::blst_p1_affine_is_inf(&aff)
+            || !blst::blst_p1_affine_on_curve(&aff)
+            || !blst::blst_p1_affine_in_g1(&aff)
+        {
             return Err(MosooError::InvalidPublicKey(
-                "uncompressed G1 point is infinity or off-curve".into(),
+                "uncompressed G1 point is infinity, off-curve, or outside G1 subgroup".into(),
             ));
         }
     }
@@ -447,14 +457,16 @@ pub fn fork_version(chain_id: u64, slot: u64) -> [u8; 4] {
                 [0x50, 0x00, 0x09, 0x10] // HOODI_DENEB_FORK_VERSION (epoch 0)
             }
         }
-        // Holesky Testnet (Chain ID 17000 - Deprecated)
+        // Holesky Testnet (Chain ID 17000 - Deprecated; EF slots: Deneb 950,272, Electra 3,710,976, Fulu 5,283,840)
         17_000 => {
-            if slot >= 2_000_000 {
-                [0x06, 0x01, 0x70, 0x00] // HOLESKY_FULU_FORK_VERSION
-            } else if slot >= 1_000_000 {
-                [0x05, 0x01, 0x70, 0x00] // HOLESKY_ELECTRA_FORK_VERSION
+            if slot >= 5_283_840 {
+                [0x06, 0x01, 0x70, 0x00] // HOLESKY_FULU_FORK_VERSION (epoch 165,120)
+            } else if slot >= 3_710_976 {
+                [0x05, 0x01, 0x70, 0x00] // HOLESKY_ELECTRA_FORK_VERSION (epoch 115,968)
+            } else if slot >= 950_272 {
+                [0x04, 0x01, 0x70, 0x00] // HOLESKY_DENEB_FORK_VERSION (epoch 29,696)
             } else {
-                [0x04, 0x01, 0x70, 0x00] // HOLESKY_DENEB_FORK_VERSION
+                [0x03, 0x01, 0x70, 0x00] // HOLESKY_CAPELLA_FORK_VERSION (genesis)
             }
         }
         _ => [0u8; 4],
@@ -544,15 +556,19 @@ pub fn ethereum_fork(chain_id: u64, slot: u64) -> EthereumFork {
                 EthereumFork::Deneb
             }
         }
+        // Holesky Testnet (Chain ID 17000 - Deneb at 950,272, Electra at 3,710,976, Fulu at 5,283,840)
         17_000 => {
-            if slot >= 2_000_000 {
+            if slot >= 5_283_840 {
                 EthereumFork::Fulu
-            } else if slot >= 1_000_000 {
+            } else if slot >= 3_710_976 {
                 EthereumFork::Electra
-            } else {
+            } else if slot >= 950_272 {
                 EthereumFork::Deneb
+            } else {
+                EthereumFork::Capella
             }
         }
+        // Custom networks supply explicit fork versions via NetworkConfig and use Altair-compatible layouts by default.
         _ => EthereumFork::Altair,
     }
 }
@@ -1158,6 +1174,14 @@ pub fn verify_sync_committee_signature_with_config(
         .map_err(|e| MosooError::InvalidPublicKey(format!("{e:?}")))?;
     let sig = Signature::from_bytes(aggregate.sync_committee_signature.as_slice())
         .map_err(|_| MosooError::InvalidSignature)?;
+    let mut sig_aff = blst::blst_p2_affine::default();
+    if unsafe {
+        blst::blst_p2_uncompress(&mut sig_aff, aggregate.sync_committee_signature.as_ptr())
+    } != BLST_ERROR::BLST_SUCCESS
+        || unsafe { blst::blst_p2_affine_is_inf(&sig_aff) }
+    {
+        return Err(MosooError::InvalidSignature);
+    }
     let result = sig.verify(true, &signing_root, ETH_BLS_DST, &[], &agg_pubkey, true);
     if result != BLST_ERROR::BLST_SUCCESS {
         return Err(MosooError::InvalidSignature);
@@ -1184,10 +1208,24 @@ pub fn verify_sync_committee_signature(
     )
 }
 
-fn hex_to_bytes32(s: &str) -> [u8; 32] {
-    let bytes = hex::decode(s).expect("invalid hex constant");
+const fn hex_nibble(b: u8) -> u8 {
+    match b {
+        b'0'..=b'9' => b - b'0',
+        b'a'..=b'f' => b - b'a' + 10,
+        b'A'..=b'F' => b - b'A' + 10,
+        _ => panic!("invalid hex constant"),
+    }
+}
+
+const fn hex_to_bytes32(s: &str) -> [u8; 32] {
+    let bytes = s.as_bytes();
+    assert!(bytes.len() == 64, "expected 64-char hex constant");
     let mut arr = [0u8; 32];
-    arr.copy_from_slice(&bytes);
+    let mut i = 0;
+    while i < 32 {
+        arr[i] = (hex_nibble(bytes[2 * i]) << 4) | hex_nibble(bytes[2 * i + 1]);
+        i += 1;
+    }
     arr
 }
 
@@ -1673,5 +1711,69 @@ mod tests {
 
         let res = blst_two_miller_loops(&candidate, &pk_bytes, &msg_g2);
         assert!(matches!(res, Err(MosooError::InvalidSignature)));
+    }
+
+    #[test]
+    fn test_holesky_ef_fork_slot_boundaries() {
+        // Capella -> Deneb at 950,272 (epoch 29,696)
+        assert_eq!(fork_version(17_000, 950_271), [0x03, 0x01, 0x70, 0x00]);
+        assert_eq!(ethereum_fork(17_000, 950_271), EthereumFork::Capella);
+        assert_eq!(fork_version(17_000, 950_272), [0x04, 0x01, 0x70, 0x00]);
+        assert_eq!(ethereum_fork(17_000, 950_272), EthereumFork::Deneb);
+
+        // Deneb -> Electra at 3,710,976 (epoch 115,968)
+        assert_eq!(fork_version(17_000, 3_710_975), [0x04, 0x01, 0x70, 0x00]);
+        assert_eq!(ethereum_fork(17_000, 3_710_975), EthereumFork::Deneb);
+        assert_eq!(fork_version(17_000, 3_710_976), [0x05, 0x01, 0x70, 0x00]);
+        assert_eq!(ethereum_fork(17_000, 3_710_976), EthereumFork::Electra);
+
+        // Electra -> Fulu at 5,283,840 (epoch 165,120)
+        assert_eq!(fork_version(17_000, 5_283_839), [0x05, 0x01, 0x70, 0x00]);
+        assert_eq!(ethereum_fork(17_000, 5_283_839), EthereumFork::Electra);
+        assert_eq!(fork_version(17_000, 5_283_840), [0x06, 0x01, 0x70, 0x00]);
+        assert_eq!(ethereum_fork(17_000, 5_283_840), EthereumFork::Fulu);
+    }
+
+    #[test]
+    fn test_parse_uncompressed_p1_rejects_off_subgroup_and_infinity() {
+        // Uncompressed G1 point at infinity (0x40 prefix in first byte, all zeros)
+        let mut inf_uncompressed = [0u8; 96];
+        inf_uncompressed[0] = 0x40;
+        assert!(matches!(
+            parse_uncompressed_on_curve_p1(&inf_uncompressed),
+            Err(MosooError::InvalidPublicKey(_))
+        ));
+
+        // Find a compressed on-curve E1 point NOT in the prime-order G1 subgroup,
+        // uncompress it to 96 bytes, and verify parse_uncompressed_on_curve_p1 rejects it.
+        let mut compressed = [0u8; 48];
+        let mut aff = blst::blst_p1_affine::default();
+        let mut found = false;
+        for v in 1u8..64u8 {
+            compressed.fill(0);
+            compressed[0] = 0x80; // compressed E1 point flag
+            compressed[47] = v;
+            let err = unsafe { blst::blst_p1_uncompress(&mut aff, compressed.as_ptr()) };
+            if err == BLST_ERROR::BLST_SUCCESS
+                && unsafe {
+                    !blst::blst_p1_affine_is_inf(&aff) && !blst::blst_p1_affine_in_g1(&aff)
+                }
+            {
+                found = true;
+                break;
+            }
+        }
+        assert!(found, "failed to construct off-subgroup E1 test point");
+
+        let mut uncompressed = [0u8; 96];
+        let mut proj = blst::blst_p1::default();
+        unsafe {
+            blst::blst_p1_from_affine(&mut proj, &aff);
+            blst::blst_p1_serialize(uncompressed.as_mut_ptr(), &proj);
+        }
+        assert!(matches!(
+            parse_uncompressed_on_curve_p1(&uncompressed),
+            Err(MosooError::InvalidPublicKey(_))
+        ));
     }
 }

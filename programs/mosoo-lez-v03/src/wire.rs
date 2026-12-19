@@ -389,7 +389,7 @@ pub enum WireProofTarget {
     },
 }
 
-pub const MAX_LOGS_PER_RECEIPT: u64 = 65_536;
+pub const MAX_LOGS_PER_RECEIPT: u64 = 4_096;
 
 fn checked_log_index(log_index: u64) -> Result<usize, &'static str> {
     if log_index > MAX_LOGS_PER_RECEIPT {
@@ -615,7 +615,10 @@ impl From<&StateProof> for WireStateProof {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub const MAX_PREDICATE_DEPTH: usize = 16;
+pub const MAX_PREDICATE_CLAUSES: u32 = 256;
+
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize)]
 pub enum WirePredicate {
     Equal { expected: [u8; 32] },
     AtLeast { min: [u8; 32] },
@@ -624,17 +627,99 @@ pub enum WirePredicate {
     Any(Vec<WirePredicate>),
 }
 
-impl From<&WirePredicate> for Predicate {
-    fn from(p: &WirePredicate) -> Self {
-        match p {
-            WirePredicate::Equal { expected } => Predicate::Equal {
-                expected: *expected,
-            },
-            WirePredicate::AtLeast { min } => Predicate::AtLeast { min: *min },
-            WirePredicate::LessThan { max } => Predicate::LessThan { max: *max },
-            WirePredicate::All(items) => Predicate::All(items.iter().map(Into::into).collect()),
-            WirePredicate::Any(items) => Predicate::Any(items.iter().map(Into::into).collect()),
+impl BorshDeserialize for WirePredicate {
+    fn deserialize_reader<R: borsh::io::Read>(reader: &mut R) -> borsh::io::Result<Self> {
+        deserialize_wire_predicate_depth(reader, 0)
+    }
+}
+
+fn deserialize_wire_predicate_depth<R: borsh::io::Read>(
+    reader: &mut R,
+    depth: usize,
+) -> borsh::io::Result<WirePredicate> {
+    if depth > MAX_PREDICATE_DEPTH {
+        return Err(borsh::io::Error::new(
+            borsh::io::ErrorKind::InvalidData,
+            "predicate recursion depth exceeds bounded maximum (16)",
+        ));
+    }
+    let tag = u8::deserialize_reader(reader)?;
+    match tag {
+        0 => Ok(WirePredicate::Equal {
+            expected: <[u8; 32]>::deserialize_reader(reader)?,
+        }),
+        1 => Ok(WirePredicate::AtLeast {
+            min: <[u8; 32]>::deserialize_reader(reader)?,
+        }),
+        2 => Ok(WirePredicate::LessThan {
+            max: <[u8; 32]>::deserialize_reader(reader)?,
+        }),
+        3 | 4 => {
+            let len = u32::deserialize_reader(reader)?;
+            if len > MAX_PREDICATE_CLAUSES {
+                return Err(borsh::io::Error::new(
+                    borsh::io::ErrorKind::InvalidData,
+                    "predicate clause count exceeds bounded maximum",
+                ));
+            }
+            let mut items = Vec::with_capacity(len as usize);
+            for _ in 0..len {
+                items.push(deserialize_wire_predicate_depth(reader, depth + 1)?);
+            }
+            if tag == 3 {
+                Ok(WirePredicate::All(items))
+            } else {
+                Ok(WirePredicate::Any(items))
+            }
         }
+        _ => Err(borsh::io::Error::new(
+            borsh::io::ErrorKind::InvalidData,
+            "invalid WirePredicate variant discriminant",
+        )),
+    }
+}
+
+fn convert_wire_predicate_depth(
+    p: &WirePredicate,
+    depth: usize,
+) -> Result<Predicate, &'static str> {
+    if depth > MAX_PREDICATE_DEPTH {
+        return Err("predicate recursion depth exceeds bounded maximum");
+    }
+    Ok(match p {
+        WirePredicate::Equal { expected } => Predicate::Equal {
+            expected: *expected,
+        },
+        WirePredicate::AtLeast { min } => Predicate::AtLeast { min: *min },
+        WirePredicate::LessThan { max } => Predicate::LessThan { max: *max },
+        WirePredicate::All(items) => {
+            if items.len() > MAX_PREDICATE_CLAUSES as usize {
+                return Err("predicate clause count exceeds bounded maximum");
+            }
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(convert_wire_predicate_depth(item, depth + 1)?);
+            }
+            Predicate::All(out)
+        }
+        WirePredicate::Any(items) => {
+            if items.len() > MAX_PREDICATE_CLAUSES as usize {
+                return Err("predicate clause count exceeds bounded maximum");
+            }
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(convert_wire_predicate_depth(item, depth + 1)?);
+            }
+            Predicate::Any(out)
+        }
+    })
+}
+
+impl TryFrom<&WirePredicate> for Predicate {
+    type Error = &'static str;
+
+    fn try_from(p: &WirePredicate) -> Result<Self, Self::Error> {
+        convert_wire_predicate_depth(p, 0)
     }
 }
 
@@ -666,5 +751,44 @@ impl From<&WirePrivacyMode> for PrivacyMode {
             WirePrivacyMode::AddressPrivate => PrivacyMode::AddressPrivate,
             WirePrivacyMode::Confidential => PrivacyMode::Confidential,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use borsh::BorshDeserialize;
+
+    fn nested_wire_predicate(depth: usize) -> WirePredicate {
+        let mut node = WirePredicate::Equal { expected: [1u8; 32] };
+        for _ in 0..depth {
+            node = WirePredicate::Any(vec![node]);
+        }
+        node
+    }
+
+    #[test]
+    fn test_wire_predicate_borsh_depth_and_clause_bounds() {
+        // Depth == MAX_PREDICATE_DEPTH (16) deserializes and converts cleanly.
+        let valid = nested_wire_predicate(MAX_PREDICATE_DEPTH);
+        let bytes = borsh::to_vec(&valid).expect("serialize depth 16");
+        let decoded = WirePredicate::try_from_slice(&bytes).expect("decode depth 16");
+        let core_pred: Predicate = (&decoded).try_into().expect("convert depth 16");
+        assert!(matches!(core_pred, Predicate::Any(_)));
+
+        // Depth == MAX_PREDICATE_DEPTH + 1 (17) fails Borsh deserialization cleanly.
+        let too_deep = nested_wire_predicate(MAX_PREDICATE_DEPTH + 1);
+        let deep_bytes = borsh::to_vec(&too_deep).expect("serialize depth 17");
+        assert!(WirePredicate::try_from_slice(&deep_bytes).is_err());
+
+        // Clause count exceeding MAX_PREDICATE_CLAUSES (256) fails before allocation.
+        let over_clauses = MAX_PREDICATE_CLAUSES + 1;
+        let mut raw = Vec::new();
+        raw.push(3u8); // WirePredicate::All discriminant
+        raw.extend_from_slice(&over_clauses.to_le_bytes());
+        assert!(WirePredicate::try_from_slice(&raw).is_err());
+
+        // Direct TryFrom rejects unvalidated oversized depth/clauses too.
+        assert!(Predicate::try_from(&too_deep).is_err());
     }
 }

@@ -481,14 +481,14 @@ pub fn plan(input: &PlanInput, ix: Instruction) -> Plan {
                         branch,
                     )
                     .unwrap_or_else(|e| refuse_core(e));
-                    let (bh, sr, rr) = verifier::verify_execution_roots_binding(
+                    let (block_num, bh, sr, rr) = verifier::verify_execution_roots_and_number_binding(
                         chain_id,
                         header.slot,
                         &core_payload,
                         execution_rlp.as_deref(),
                     )
                     .unwrap_or_else(|e| refuse_core(e));
-                    (core_payload.block_number, bh, sr, rr)
+                    (block_num, bh, sr, rr)
                 } else {
                     (0, [0u8; 32], [0u8; 32], [0u8; 32])
                 };
@@ -678,13 +678,14 @@ pub fn plan(input: &PlanInput, ix: Instruction) -> Plan {
                 exec_branch,
             )
             .unwrap_or_else(|e| refuse_core(e));
-            let (exec_hash, exec_state_root, receipts_root) = verifier::verify_execution_roots_binding(
-                current.chain_id,
-                core_update.finalized_header.slot,
-                payload,
-                core_update.execution_rlp.as_deref(),
-            )
-            .unwrap_or_else(|e| refuse_core(e));
+            let (exec_block_num, exec_hash, exec_state_root, receipts_root) =
+                verifier::verify_execution_roots_and_number_binding(
+                    current.chain_id,
+                    core_update.finalized_header.slot,
+                    payload,
+                    core_update.execution_rlp.as_deref(),
+                )
+                .unwrap_or_else(|e| refuse_core(e));
 
             let mut rotated_current_comm = current.current_committee_root;
             let mut next_comm_root = current.next_committee_root;
@@ -720,7 +721,7 @@ pub fn plan(input: &PlanInput, ix: Instruction) -> Plan {
                 next_committee_root: next_comm_root,
                 current_header_hash: fin_hash,
                 current_state_root: core_update.finalized_header.state_root,
-                execution_block_number: payload.block_number,
+                execution_block_number: exec_block_num,
                 execution_block_hash: exec_hash,
                 execution_state_root: exec_state_root,
                 receipts_root,
@@ -994,7 +995,9 @@ pub fn apply(effect: Effect, pre: &[u8]) -> Option<Vec<u8>> {
             let core_proof: StateProof = (&q.proof)
                 .try_into()
                 .unwrap_or_else(|e| refuse(E_ACCOUNTS, e));
-            let core_pred: Predicate = (&q.predicate).into();
+            let core_pred: Predicate = (&q.predicate)
+                .try_into()
+                .unwrap_or_else(|e| refuse(E_ACCOUNTS, e));
             let core_mode: Option<PrivacyMode> = q.privacy_mode.as_ref().map(Into::into);
             let _stmt = verifier::verify_statement_against_authenticated_header(
                 r.chain_id,

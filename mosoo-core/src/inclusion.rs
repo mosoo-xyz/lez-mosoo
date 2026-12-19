@@ -398,6 +398,12 @@ pub fn verify_state_proof(
                         verified_log.topics.len()
                     )));
                 }
+                if verified_log.topics[3].0[0..24] != [0u8; 24] {
+                    return Err(MosooError::Internal(
+                        "nonce topic in DepositETH log must have canonical 24 leading zero bytes"
+                            .into(),
+                    ));
+                }
             } else if sig == deposit_topic0_bytes32 || sig == deposit_topic0_addr {
                 if verified_log.topics.len() != 3 {
                     return Err(MosooError::RlpDecodeFailed(format!(
@@ -449,6 +455,11 @@ pub fn verify_state_proof(
                     "deposit log data must be exactly 32 bytes, got {}",
                     verified_log.data.len()
                 )));
+            }
+            if U256::from_be_slice(&verified_log.data).is_zero() {
+                return Err(MosooError::Internal(
+                    "NativeEthDeposit amount cannot be zero".into(),
+                ));
             }
             Ok(VerifiedValue::LogData(verified_log.data))
         }
@@ -508,6 +519,16 @@ pub fn verify_state_proof(
                     "DepositERC20 log data must be exactly 64 bytes (abi.encode(amount, nonce)), got {}",
                     verified_log.data.len()
                 )));
+            }
+            if U256::from_be_slice(&verified_log.data[..32]).is_zero() {
+                return Err(MosooError::Internal(
+                    "DepositERC20 amount cannot be zero".into(),
+                ));
+            }
+            if verified_log.data[32..56] != [0u8; 24] {
+                return Err(MosooError::Internal(
+                    "DepositERC20 nonce ABI word must have 24 leading zero bytes".into(),
+                ));
             }
             // data is abi.encode(amount, nonce): first 32 bytes is amount
             Ok(VerifiedValue::LogData(verified_log.data[..32].to_vec()))
@@ -638,7 +659,7 @@ pub fn decode_and_validate_receipt(
     };
 
     // Parse receipt fields: [status_or_state_root, cumulative_gas_used, logs_bloom, logs]
-    let fields = rlp_decode_list_items(rlp_payload)?;
+    let fields = rlp_decode_list_items_bounded(rlp_payload, Some(4))?;
     if fields.len() != 4 {
         return Err(MosooError::RlpDecodeFailed(format!(
             "receipt must have exactly 4 items, got {}",
@@ -649,7 +670,7 @@ pub fn decode_and_validate_receipt(
     // Validate transaction execution status (EIP-658). Only canonical EIP-658 success status == 1
     // (`[1u8]`) is accepted; reverted (`[]`/`[0u8]`) or non-canonical (`!= [1u8]`, e.g. `[2u8]`)
     // transactions MUST NOT be attested.
-    let status_raw = rlp_strip_prefix(fields[0]);
+    let status_raw = rlp_decode_string_bytes(fields[0])?;
     if status_raw != [1u8] {
         return Err(MosooError::Internal(
             "transaction reverted or invalid EIP-658 status (status != 1); events from failed transactions cannot be attested"
@@ -658,13 +679,7 @@ pub fn decode_and_validate_receipt(
     }
 
     // Parse logs list: [log_0, log_1, ...]
-    let raw_logs = rlp_decode_list_items(fields[3])?;
-    if raw_logs.len() > MAX_LOGS_PER_RECEIPT {
-        return Err(MosooError::RlpDecodeFailed(format!(
-            "receipt log count {} exceeds maximum {MAX_LOGS_PER_RECEIPT}",
-            raw_logs.len()
-        )));
-    }
+    let raw_logs = rlp_decode_list_items_bounded(fields[3], Some(MAX_LOGS_PER_RECEIPT))?;
     if target_log_index >= raw_logs.len() {
         return Err(MosooError::LogIndexOutOfBounds {
             log_index: target_log_index,
@@ -673,7 +688,7 @@ pub fn decode_and_validate_receipt(
     }
 
     // Parse target log: [address, [topic0, topic1, ...], data]
-    let log_fields = rlp_decode_list_items(raw_logs[target_log_index])?;
+    let log_fields = rlp_decode_list_items_bounded(raw_logs[target_log_index], Some(3))?;
     if log_fields.len() != 3 {
         return Err(MosooError::RlpDecodeFailed(format!(
             "log must have exactly 3 items (address, topics, data), got {}",
@@ -681,7 +696,7 @@ pub fn decode_and_validate_receipt(
         )));
     }
 
-    let emitter_bytes = rlp_strip_prefix(log_fields[0]);
+    let emitter_bytes = rlp_decode_string_bytes(log_fields[0])?;
     if emitter_bytes.len() != 20 {
         return Err(MosooError::RlpDecodeFailed(format!(
             "emitter address is {} bytes, expected 20",
@@ -699,16 +714,10 @@ pub fn decode_and_validate_receipt(
         }
     }
 
-    let topic_items = rlp_decode_list_items(log_fields[1])?;
-    if topic_items.len() > MAX_TOPICS_PER_LOG {
-        return Err(MosooError::RlpDecodeFailed(format!(
-            "log has {} topics, maximum allowed is {MAX_TOPICS_PER_LOG}",
-            topic_items.len()
-        )));
-    }
+    let topic_items = rlp_decode_list_items_bounded(log_fields[1], Some(MAX_TOPICS_PER_LOG))?;
     let mut topics = Vec::with_capacity(topic_items.len());
     for item in topic_items {
-        let topic_bytes = rlp_strip_prefix(item);
+        let topic_bytes = rlp_decode_string_bytes(item)?;
         if topic_bytes.len() != 32 {
             return Err(MosooError::RlpDecodeFailed(format!(
                 "topic is {} bytes, expected 32",
@@ -731,7 +740,7 @@ pub fn decode_and_validate_receipt(
         }
     }
 
-    let data = rlp_strip_prefix(log_fields[2]).to_vec();
+    let data = rlp_decode_string_bytes(log_fields[2])?.to_vec();
 
     Ok(VerifiedLog {
         emitter,
@@ -770,6 +779,11 @@ pub fn decode_deposit_eth_log(
                 log.topics.len()
             )));
         }
+        if log.topics[3].0[0..24] != [0u8; 24] {
+            return Err(MosooError::Internal(
+                "nonce topic in DepositETH log must have canonical 24 leading zero bytes".into(),
+            ));
+        }
         let mut buf = [0u8; 8];
         buf.copy_from_slice(&log.topics[3].0[24..32]);
         u64::from_be_bytes(buf)
@@ -807,6 +821,11 @@ pub fn decode_deposit_eth_log(
     let mut amount_bytes = [0u8; 32];
     amount_bytes.copy_from_slice(&log.data[0..32]);
     let amount = U256::from_be_bytes(amount_bytes);
+    if amount.is_zero() {
+        return Err(MosooError::Internal(
+            "DepositETH amount cannot be zero".into(),
+        ));
+    }
 
     Ok((sender, recipient, amount, nonce))
 }
@@ -862,6 +881,16 @@ pub fn decode_deposit_erc20_log(
     let mut amount_bytes = [0u8; 32];
     amount_bytes.copy_from_slice(&log.data[0..32]);
     let amount = U256::from_be_bytes(amount_bytes);
+    if amount.is_zero() {
+        return Err(MosooError::Internal(
+            "DepositERC20 amount cannot be zero".into(),
+        ));
+    }
+    if log.data[32..56] != [0u8; 24] {
+        return Err(MosooError::Internal(
+            "DepositERC20 nonce ABI word must have 24 leading zero bytes".into(),
+        ));
+    }
 
     let mut nonce_buf = [0u8; 8];
     nonce_buf.copy_from_slice(&log.data[56..64]);
@@ -982,8 +1011,17 @@ pub fn decode_deposit_committed_from_proof(
     decode_deposit_committed_log(&verified_log)
 }
 
-/// Parse an RLP list into the byte slices of its child items.
+/// Parse an RLP list into the byte slices of its child items without item-count limit.
 pub fn rlp_decode_list_items(buf: &[u8]) -> Result<Vec<&[u8]>, MosooError> {
+    rlp_decode_list_items_bounded(buf, None)
+}
+
+/// Parse an RLP list into the byte slices of its child items, rejecting canonical-encoding violations
+/// and stopping before allocating past `max_items`.
+pub fn rlp_decode_list_items_bounded(
+    buf: &[u8],
+    max_items: Option<usize>,
+) -> Result<Vec<&[u8]>, MosooError> {
     if buf.is_empty() {
         return Err(MosooError::RlpDecodeFailed("empty buffer".into()));
     }
@@ -993,7 +1031,17 @@ pub fn rlp_decode_list_items(buf: &[u8]) -> Result<Vec<&[u8]>, MosooError> {
         if buf.len() < 1 + ll {
             return Err(MosooError::RlpDecodeFailed("truncated list header".into()));
         }
+        if buf[1] == 0 {
+            return Err(MosooError::RlpDecodeFailed(
+                "non-canonical leading zero in RLP list length".into(),
+            ));
+        }
         let len = decode_be_usize(&buf[1..1 + ll])?;
+        if len < 56 {
+            return Err(MosooError::RlpDecodeFailed(
+                "non-canonical long RLP list prefix for short payload".into(),
+            ));
+        }
         let total = 1usize
             .checked_add(ll)
             .and_then(|v| v.checked_add(len))
@@ -1030,6 +1078,13 @@ pub fn rlp_decode_list_items(buf: &[u8]) -> Result<Vec<&[u8]>, MosooError> {
     let mut items = Vec::new();
     let mut remaining = payload;
     while !remaining.is_empty() {
+        if let Some(limit) = max_items {
+            if items.len() >= limit {
+                return Err(MosooError::RlpDecodeFailed(format!(
+                    "RLP list item count exceeds maximum {limit}"
+                )));
+            }
+        }
         let (item, rest) = rlp_next_item(remaining)?;
         items.push(item);
         remaining = rest;
@@ -1117,7 +1172,11 @@ fn verify_storage_slot(
     // Decode storage value: big-endian integer, zero-padded to 32 bytes.
     let raw = storage_value.unwrap_or_default();
     let mut value = [0u8; 32];
-    let stripped = rlp_strip_prefix(&raw);
+    let stripped = if raw.is_empty() {
+        &[]
+    } else {
+        rlp_decode_string_bytes(&raw)?
+    };
     if stripped.len() > 32 {
         return Err(MosooError::InvalidTrieProof);
     }
@@ -1129,12 +1188,7 @@ fn verify_storage_slot(
 
 fn decode_account_balance(rlp: &[u8]) -> Result<U256, MosooError> {
     let fields = rlp_decode_account_fields(rlp)?;
-    if fields[1].first().is_some_and(|&b| b >= 0xc0) {
-        return Err(MosooError::RlpDecodeFailed(
-            "account balance RLP field must be scalar string, not list".into(),
-        ));
-    }
-    let balance_bytes = rlp_strip_prefix(fields[1]);
+    let balance_bytes = rlp_decode_string_bytes(fields[1])?;
     if balance_bytes.len() > 32 {
         return Err(MosooError::RlpDecodeFailed(format!(
             "account balance is {} bytes, exceeds 32",
@@ -1146,12 +1200,7 @@ fn decode_account_balance(rlp: &[u8]) -> Result<U256, MosooError> {
 
 fn decode_account_storage_root(rlp: &[u8]) -> Result<B256, MosooError> {
     let fields = rlp_decode_account_fields(rlp)?;
-    if fields[2].first().is_some_and(|&b| b >= 0xc0) {
-        return Err(MosooError::RlpDecodeFailed(
-            "storage_root RLP field must be scalar string, not list".into(),
-        ));
-    }
-    let root_bytes = rlp_strip_prefix(fields[2]);
+    let root_bytes = rlp_decode_string_bytes(fields[2])?;
     if root_bytes.len() != 32 {
         return Err(MosooError::RlpDecodeFailed(format!(
             "storage_root is {} bytes, expected 32",
@@ -1176,7 +1225,17 @@ fn rlp_decode_account_fields(rlp: &[u8]) -> Result<[&[u8]; 4], MosooError> {
                 "truncated account RLP list length-of-length".into(),
             ));
         }
+        if buf[1] == 0 {
+            return Err(MosooError::RlpDecodeFailed(
+                "non-canonical leading zero in account RLP list length".into(),
+            ));
+        }
         let list_len = decode_be_usize(&buf[1..1 + ll])?;
+        if list_len < 56 {
+            return Err(MosooError::RlpDecodeFailed(
+                "non-canonical long RLP prefix for short account payload".into(),
+            ));
+        }
         let total = 1usize
             .checked_add(ll)
             .and_then(|v| v.checked_add(list_len))
@@ -1227,10 +1286,10 @@ fn rlp_next_item(buf: &[u8]) -> Result<(&[u8], &[u8]), MosooError> {
         ));
     }
     let first = buf[0] as usize;
-    let (len, hlen) = if first < 0x80 {
-        (1usize, 0usize)
+    let (len, hlen, check_single_canon) = if first < 0x80 {
+        (1usize, 0usize, false)
     } else if first < 0xb8 {
-        (first - 0x80, 1)
+        (first - 0x80, 1, first == 0x81)
     } else if first < 0xc0 {
         let ll = first - 0xb7;
         if buf.len() < 1 + ll {
@@ -1238,10 +1297,20 @@ fn rlp_next_item(buf: &[u8]) -> Result<(&[u8], &[u8]), MosooError> {
                 "truncated RLP string length-of-length".into(),
             ));
         }
+        if buf[1] == 0 {
+            return Err(MosooError::RlpDecodeFailed(
+                "non-canonical leading zero in RLP string length".into(),
+            ));
+        }
         let l = decode_be_usize(&buf[1..1 + ll])?;
-        (l, 1 + ll)
+        if l < 56 {
+            return Err(MosooError::RlpDecodeFailed(
+                "non-canonical long RLP string prefix for short payload".into(),
+            ));
+        }
+        (l, 1 + ll, false)
     } else if first < 0xf8 {
-        (first - 0xc0, 1)
+        (first - 0xc0, 1, false)
     } else {
         let ll = first - 0xf7;
         if buf.len() < 1 + ll {
@@ -1249,8 +1318,18 @@ fn rlp_next_item(buf: &[u8]) -> Result<(&[u8], &[u8]), MosooError> {
                 "truncated RLP list length-of-length".into(),
             ));
         }
+        if buf[1] == 0 {
+            return Err(MosooError::RlpDecodeFailed(
+                "non-canonical leading zero in RLP list length".into(),
+            ));
+        }
         let l = decode_be_usize(&buf[1..1 + ll])?;
-        (l, 1 + ll)
+        if l < 56 {
+            return Err(MosooError::RlpDecodeFailed(
+                "non-canonical long RLP list prefix for short payload".into(),
+            ));
+        }
+        (l, 1 + ll, false)
     };
     let total = hlen
         .checked_add(len)
@@ -1258,7 +1337,38 @@ fn rlp_next_item(buf: &[u8]) -> Result<(&[u8], &[u8]), MosooError> {
     if buf.len() < total {
         return Err(MosooError::RlpDecodeFailed("truncated RLP item".into()));
     }
+    if check_single_canon && buf[1] < 0x80 {
+        return Err(MosooError::RlpDecodeFailed(
+            "non-canonical RLP single-byte string encoding".into(),
+        ));
+    }
     Ok((&buf[..total], &buf[total..]))
+}
+
+fn rlp_decode_string_bytes(item: &[u8]) -> Result<&[u8], MosooError> {
+    if item.is_empty() {
+        return Err(MosooError::RlpDecodeFailed("empty RLP scalar item".into()));
+    }
+    let first = item[0] as usize;
+    if first >= 0xc0 {
+        return Err(MosooError::RlpDecodeFailed(
+            "expected RLP byte string, got list".into(),
+        ));
+    }
+    let (decoded, rest) = rlp_next_item(item)?;
+    if !rest.is_empty() {
+        return Err(MosooError::RlpDecodeFailed(
+            "trailing bytes after RLP scalar item".into(),
+        ));
+    }
+    Ok(if first < 0x80 {
+        decoded
+    } else if first < 0xb8 {
+        &decoded[1..]
+    } else {
+        let ll = first - 0xb7;
+        &decoded[1 + ll..]
+    })
 }
 
 pub fn rlp_strip_prefix(item: &[u8]) -> &[u8] {
@@ -1325,13 +1435,13 @@ pub fn execution_header_roots(
     if &hash.0 != expected_block_hash {
         return Err(MosooError::GloasExecutionRlpMismatch);
     }
-    let items = rlp_decode_list_items(execution_rlp)?;
+    let items = rlp_decode_list_items_bounded(execution_rlp, Some(64))?;
     if items.len() < 15 {
         return Err(MosooError::RlpDecodeFailed(
             "execution block header RLP has fewer than 15 fields".into(),
         ));
     }
-    let state_bytes = rlp_strip_prefix(items[3]);
+    let state_bytes = rlp_decode_string_bytes(items[3])?;
     if state_bytes.len() != 32 {
         return Err(MosooError::RlpDecodeFailed(
             "invalid state_root length in execution block header RLP".into(),
@@ -1340,7 +1450,7 @@ pub fn execution_header_roots(
     let mut state_root = [0u8; 32];
     state_root.copy_from_slice(state_bytes);
 
-    let receipts_bytes = rlp_strip_prefix(items[5]);
+    let receipts_bytes = rlp_decode_string_bytes(items[5])?;
     if receipts_bytes.len() != 32 {
         return Err(MosooError::RlpDecodeFailed(
             "invalid receipts_root length in execution block header RLP".into(),
@@ -1349,7 +1459,7 @@ pub fn execution_header_roots(
     let mut receipts_root = [0u8; 32];
     receipts_root.copy_from_slice(receipts_bytes);
 
-    let num_bytes = rlp_strip_prefix(items[8]);
+    let num_bytes = rlp_decode_string_bytes(items[8])?;
     if num_bytes.len() > 8 {
         return Err(MosooError::RlpDecodeFailed(
             "block number in execution block header RLP exceeds u64".into(),
@@ -2972,5 +3082,91 @@ mod tests {
             rlp_decode_account_fields(&rlp_trailing),
             Err(MosooError::RlpDecodeFailed(_))
         ));
+    }
+
+    #[test]
+    fn test_canonical_rlp_and_deposit_nonce_padding_and_zero_amount_rejected() {
+        // 1. Non-canonical single-byte RLP string (< 0x80 encoded with 0x81 prefix)
+        assert!(matches!(
+            rlp_decode_string_bytes(&[0x81, 0x05]),
+            Err(MosooError::RlpDecodeFailed(_))
+        ));
+
+        // 2. Non-canonical long list header (payload length 2 < 56 encoded with 0xf8)
+        assert!(matches!(
+            rlp_decode_list_items_bounded(&[0xf8, 0x02, 0x01, 0x02], None),
+            Err(MosooError::RlpDecodeFailed(_))
+        ));
+
+        // 3. Non-canonical leading zero in multi-byte length header
+        let mut leading_zero_list = vec![0xf9, 0x00, 0x38];
+        leading_zero_list.resize(3 + 56, 0x01);
+        assert!(matches!(
+            rlp_decode_list_items_bounded(&leading_zero_list, None),
+            Err(MosooError::RlpDecodeFailed(_))
+        ));
+
+        // 4. DepositETH dirty upper 24 bytes in nonce topic & zero amount rejected
+        let eth_sig = B256::from(alloy_primitives::keccak256(
+            b"DepositETH(address,bytes32,uint256,uint64)",
+        ));
+        let mut dirty_nonce = [0u8; 32];
+        dirty_nonce[0] = 0x01; // non-zero in high bits outside u64
+        dirty_nonce[31] = 0x07;
+        let eth_dirty_nonce = VerifiedLog {
+            emitter: Address::repeat_byte(0x42),
+            topics: vec![
+                eth_sig,
+                B256::left_padding_from(Address::repeat_byte(0x11).as_slice()),
+                B256::from([0x22u8; 32]),
+                B256::from(dirty_nonce),
+            ],
+            data: U256::from(100u64).to_be_bytes::<32>().to_vec(),
+            tx_index: 0,
+            log_index: 0,
+        };
+        assert!(decode_deposit_eth_log(&eth_dirty_nonce).is_err());
+
+        let eth_zero_amount = VerifiedLog {
+            topics: vec![
+                eth_sig,
+                B256::left_padding_from(Address::repeat_byte(0x11).as_slice()),
+                B256::from([0x22u8; 32]),
+                B256::left_padding_from(&7u64.to_be_bytes()),
+            ],
+            data: vec![0u8; 32],
+            ..eth_dirty_nonce
+        };
+        assert!(decode_deposit_eth_log(&eth_zero_amount).is_err());
+
+        // 5. DepositERC20 dirty upper 24 bytes in data nonce & zero amount rejected
+        let erc20_sig = B256::from(alloy_primitives::keccak256(
+            b"DepositERC20(address,address,bytes32,uint256,uint64)",
+        ));
+        let mut dirty_data = Vec::with_capacity(64);
+        dirty_data.extend_from_slice(&U256::from(500u64).to_be_bytes::<32>());
+        dirty_data.extend_from_slice(&dirty_nonce);
+        let erc20_dirty_nonce = VerifiedLog {
+            emitter: Address::repeat_byte(0x42),
+            topics: vec![
+                erc20_sig,
+                B256::left_padding_from(Address::repeat_byte(0xa0).as_slice()),
+                B256::left_padding_from(Address::repeat_byte(0x11).as_slice()),
+                B256::from([0x22u8; 32]),
+            ],
+            data: dirty_data,
+            tx_index: 0,
+            log_index: 0,
+        };
+        assert!(decode_deposit_erc20_log(&erc20_dirty_nonce).is_err());
+
+        let mut zero_amount_data = Vec::with_capacity(64);
+        zero_amount_data.extend_from_slice(&[0u8; 32]);
+        zero_amount_data.extend_from_slice(&B256::left_padding_from(&7u64.to_be_bytes()).0);
+        let erc20_zero_amount = VerifiedLog {
+            data: zero_amount_data,
+            ..erc20_dirty_nonce
+        };
+        assert!(decode_deposit_erc20_log(&erc20_zero_amount).is_err());
     }
 }

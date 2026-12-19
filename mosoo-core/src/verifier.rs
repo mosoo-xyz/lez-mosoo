@@ -1511,22 +1511,17 @@ pub fn verify_statement_against_authenticated_header(
         } => {
             let mut dc = [0u8; 20];
             dc.copy_from_slice(deposit_contract.as_slice());
-            if has_explicit_config {
-                if !effective_config.is_trusted_locker(instance_chain_id, &dc) {
-                    return Err(MosooError::UntrustedDepositContract {
-                        chain_id: instance_chain_id,
-                        contract: dc,
-                    });
-                }
-            } else if let Some(canonical_locker) =
-                effective_config.get_trusted_locker(instance_chain_id)
+            if (has_explicit_config
+                || !cfg!(any(test, feature = "test-harness"))
+                || effective_config
+                    .get_trusted_locker(instance_chain_id)
+                    .is_some())
+                && !effective_config.is_trusted_shielded_locker(instance_chain_id, &dc)
             {
-                if dc != canonical_locker {
-                    return Err(MosooError::UntrustedDepositContract {
-                        chain_id: instance_chain_id,
-                        contract: dc,
-                    });
-                }
+                return Err(MosooError::UntrustedDepositContract {
+                    chain_id: instance_chain_id,
+                    contract: dc,
+                });
             }
         }
         inclusion::ProofTarget::Erc20Deposit {
@@ -1536,26 +1531,22 @@ pub fn verify_statement_against_authenticated_header(
         } => {
             let mut dc = [0u8; 20];
             dc.copy_from_slice(deposit_contract.as_slice());
-            if has_explicit_config {
-                if !effective_config.is_trusted_locker(instance_chain_id, &dc) {
-                    return Err(MosooError::UntrustedDepositContract {
-                        chain_id: instance_chain_id,
-                        contract: dc,
-                    });
-                }
-            } else if let Some(canonical_locker) =
-                effective_config.get_trusted_locker(instance_chain_id)
+            if (has_explicit_config
+                || !cfg!(any(test, feature = "test-harness"))
+                || effective_config
+                    .get_trusted_locker(instance_chain_id)
+                    .is_some())
+                && !effective_config.is_trusted_shielded_locker(instance_chain_id, &dc)
             {
-                if dc != canonical_locker {
-                    return Err(MosooError::UntrustedDepositContract {
-                        chain_id: instance_chain_id,
-                        contract: dc,
-                    });
-                }
+                return Err(MosooError::UntrustedDepositContract {
+                    chain_id: instance_chain_id,
+                    contract: dc,
+                });
             }
             let mut tc = [0u8; 20];
             tc.copy_from_slice(token_contract.as_slice());
             if (has_explicit_config
+                || !cfg!(any(test, feature = "test-harness"))
                 || effective_config
                     .allowed_tokens
                     .contains_key(&instance_chain_id))
@@ -1575,6 +1566,7 @@ pub fn verify_statement_against_authenticated_header(
             let mut dc = [0u8; 20];
             dc.copy_from_slice(deposit_contract.as_slice());
             if (has_explicit_config
+                || !cfg!(any(test, feature = "test-harness"))
                 || effective_config
                     .get_trusted_locker(instance_chain_id)
                     .is_some())
@@ -1589,6 +1581,7 @@ pub fn verify_statement_against_authenticated_header(
                 let mut tc = [0u8; 20];
                 tc.copy_from_slice(token_contract.as_slice());
                 if (has_explicit_config
+                    || !cfg!(any(test, feature = "test-harness"))
                     || effective_config
                         .allowed_tokens
                         .contains_key(&instance_chain_id))
@@ -2542,13 +2535,15 @@ pub fn verify_execution_payload_branch(
 ///
 /// If `payload_header` contains conflicting non-zero roots, or if `execution_rlp` is missing,
 /// this function fails closed with `ExecutionPayloadBranchInvalid` or `GloasExecutionRlpMismatch`.
+/// Cryptographically binds execution payload `(block_number, block_hash, state_root, receipts_root)`
+/// against `payload_header` and (for Gloas ePBS) the RLP execution block header.
 #[allow(clippy::type_complexity)]
-pub fn verify_execution_roots_binding(
+pub fn verify_execution_roots_and_number_binding(
     chain_id: u64,
     slot: u64,
     payload_header: &ExecutionPayloadHeader,
     execution_rlp: Option<&[u8]>,
-) -> Result<([u8; 32], [u8; 32], [u8; 32]), MosooError> {
+) -> Result<(u64, [u8; 32], [u8; 32], [u8; 32]), MosooError> {
     let gindex = crypto::execution_proof_gindex(chain_id, slot);
     if gindex == crypto::EXECUTION_BLOCK_HASH_GINDEX_GLOAS {
         let rlp = execution_rlp.ok_or(MosooError::GloasExecutionRlpMismatch)?;
@@ -2570,17 +2565,31 @@ pub fn verify_execution_roots_binding(
         }
 
         Ok((
+            derived_block_num,
             payload_header.block_hash,
             derived_state_root,
             derived_receipts_root,
         ))
     } else {
         Ok((
+            payload_header.block_number,
             payload_header.block_hash,
             payload_header.state_root,
             payload_header.receipts_root,
         ))
     }
+}
+
+#[allow(clippy::type_complexity)]
+pub fn verify_execution_roots_binding(
+    chain_id: u64,
+    slot: u64,
+    payload_header: &ExecutionPayloadHeader,
+    execution_rlp: Option<&[u8]>,
+) -> Result<([u8; 32], [u8; 32], [u8; 32]), MosooError> {
+    let (_block_number, block_hash, state_root, receipts_root) =
+        verify_execution_roots_and_number_binding(chain_id, slot, payload_header, execution_rlp)?;
+    Ok((block_hash, state_root, receipts_root))
 }
 
 /// Verify provenance and root integrity of a `HeaderRecord` against an authenticated `InstanceAccount`.
@@ -2933,6 +2942,76 @@ mod signer_auth_tests {
         assert!(matches!(
             adapter.dispatch_register_network_checkpoint(admin, admin, 1, [0x22u8; 32], 500),
             Ok(InstructionOutput::ConfigUpdated)
+        ));
+    }
+
+    #[test]
+    fn test_verify_execution_roots_and_number_binding_gloas_rlp() {
+        let expected_state = [0x33u8; 32];
+        let expected_receipts = [0x44u8; 32];
+        let expected_num = 999_999u64;
+        let rlp = crate::inclusion::test_helpers::build_test_execution_header_rlp(
+            expected_state,
+            expected_receipts,
+            expected_num,
+        );
+        let block_hash = alloy_primitives::keccak256(&rlp).0;
+        let payload_header = crate::types::ExecutionPayloadHeader {
+            parent_hash: [0u8; 32],
+            fee_recipient: [0u8; 20],
+            state_root: [0u8; 32],
+            receipts_root: [0u8; 32],
+            logs_bloom: Vec::new(),
+            prev_randao: [0u8; 32],
+            block_number: 0,
+            gas_limit: 0,
+            gas_used: 0,
+            timestamp: 0,
+            extra_data: Vec::new(),
+            base_fee_per_gas: [0u8; 32],
+            block_hash,
+            transactions_root: [0u8; 32],
+            withdrawals_root: None,
+            blob_gas_used: None,
+            excess_blob_gas: None,
+        };
+
+        // Sepolia Gloas slot >= 11_296_768 derives block_number & roots directly from RLP.
+        let gloas_slot = 11_296_768u64;
+        let res = verify_execution_roots_and_number_binding(
+            crate::types::ETH_SEPOLIA_CHAIN_ID,
+            gloas_slot,
+            &payload_header,
+            Some(&rlp),
+        )
+        .expect("Gloas RLP binding succeeds");
+        assert_eq!(
+            res,
+            (expected_num, block_hash, expected_state, expected_receipts)
+        );
+
+        // Missing RLP fails closed on Gloas.
+        assert!(matches!(
+            verify_execution_roots_and_number_binding(
+                crate::types::ETH_SEPOLIA_CHAIN_ID,
+                gloas_slot,
+                &payload_header,
+                None,
+            ),
+            Err(MosooError::GloasExecutionRlpMismatch)
+        ));
+
+        // Conflicting non-zero payload_header.block_number is rejected.
+        let mut conflicting = payload_header;
+        conflicting.block_number = 123;
+        assert!(matches!(
+            verify_execution_roots_and_number_binding(
+                crate::types::ETH_SEPOLIA_CHAIN_ID,
+                gloas_slot,
+                &conflicting,
+                Some(&rlp),
+            ),
+            Err(MosooError::ExecutionPayloadBranchInvalid)
         ));
     }
 }
