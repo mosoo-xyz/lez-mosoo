@@ -2205,3 +2205,62 @@ fn test_mint_deposit_authenticated_store_rejects_unbacked_storage_proof() {
     );
     assert_eq!(res, Err(ReceiverError::DepositBackingRequired));
 }
+
+#[test]
+fn test_shielded_zero_secret_untrusted_source_and_zero_token_rejected() {
+    use mosoo_core::types::{CANONICAL_SEPOLIA_MOSOO_INSTANCE, ETH_SEPOLIA_CHAIN_ID};
+
+    let mut ledger = Erc20Ledger::new();
+    let token = [0x11; 20];
+    let alice = [0x22; 32];
+    ledger.accounts.insert(
+        (token, alice),
+        Erc20Account {
+            token,
+            owner: alice,
+            balance: 1_000,
+            deposit_count: u64::MAX,
+            burn_count: 0,
+        },
+    );
+    ledger.total_supplies.insert(token, 1_000);
+
+    // 1. Zero burn_secret rejected cleanly.
+    assert_eq!(
+        ledger.burn_shielded_tokens(
+            ETH_SEPOLIA_CHAIN_ID,
+            &CANONICAL_SEPOLIA_MOSOO_INSTANCE,
+            &token,
+            &alice,
+            100,
+            &[0u8; 32],
+        ),
+        Err(ReceiverError::InvalidShieldedPreimage)
+    );
+
+    // 2. Untrusted source instance rejected on pinned chain.
+    assert_eq!(
+        ledger.burn_shielded_tokens(
+            ETH_SEPOLIA_CHAIN_ID,
+            &[0x99u8; 32],
+            &token,
+            &alice,
+            100,
+            &[0x55u8; 32],
+        ),
+        Err(ReceiverError::UntrustedSourceInstance)
+    );
+
+    // 3. Zero token contract rejected on burn_tokens.
+    assert_eq!(
+        ledger.burn_tokens(
+            ETH_SEPOLIA_CHAIN_ID,
+            &[0u8; 20],
+            &alice,
+            100,
+            &[0x44u8; 20],
+            10
+        ),
+        Err(ReceiverError::ZeroAddress)
+    );
+}

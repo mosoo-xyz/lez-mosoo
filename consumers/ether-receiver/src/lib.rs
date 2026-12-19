@@ -11,6 +11,7 @@ pub use mosoo_core::types::{
     PROOF_TYPE_SHIELDED_DEPOSIT,
 };
 use serde::{Deserialize, Serialize};
+#[cfg(any(test, feature = "test-harness"))]
 use sha2::Digest;
 use std::collections::{HashMap, HashSet};
 use thiserror::Error;
@@ -399,10 +400,10 @@ pub fn claim_ether_authenticated_pda_u256(
     if statement_account.statement.source_instance_pda == [0u8; 32] {
         return Err(EtherReceiverError::UnauthenticatedSourceInstance);
     }
-    let pinned_pda = TrustedBridgeConfig::canonical()
-        .get_trusted_instance(statement_account.statement.chain_id)
-        .ok_or(EtherReceiverError::UntrustedSourceInstance)?;
-    if statement_account.statement.source_instance_pda != pinned_pda {
+    if !TrustedBridgeConfig::canonical().is_trusted_instance(
+        statement_account.statement.chain_id,
+        &statement_account.statement.source_instance_pda,
+    ) {
         return Err(EtherReceiverError::UntrustedSourceInstance);
     }
     claim_ether_u256_internal(&statement_account.statement, nullifiers, min_wei)
@@ -1665,16 +1666,21 @@ pub fn verify_native_eth_deposit_authenticated_store_details<S: mosoo_core::type
         return Err(EtherReceiverError::UntrustedInstanceAccount(*instance_pda));
     }
 
-    // 4. Guard: Verify authentic stored instance's bootstrap root matches pinned trusted checkpoint
-    let expected_checkpoint = loaded_config
+    // 4. Guard: Verify authentic stored instance's bootstrap root matches pinned trusted checkpoint(s)
+    let has_checkpoint = loaded_config
         .get_trusted_checkpoint(authentic_instance.chain_id)
-        .ok_or_else(|| {
-            EtherReceiverError::AttestationFailed(
-                "trusted checkpoint root absent from stored configuration for target chain".into(),
-            )
-        })?;
+        .is_some()
+        || loaded_config
+            .trusted_checkpoints_registry
+            .get(&authentic_instance.chain_id)
+            .is_some_and(|s| !s.is_empty());
 
-    if authentic_instance.bootstrap_header_hash != expected_checkpoint {
+    if !has_checkpoint
+        || !loaded_config.is_trusted_checkpoint(
+            authentic_instance.chain_id,
+            &authentic_instance.bootstrap_header_hash,
+        )
+    {
         return Err(EtherReceiverError::AttestationFailed(
             "authenticated instance bootstrap root does not match pinned trusted checkpoint".into(),
         ));
@@ -1690,7 +1696,9 @@ pub fn verify_native_eth_deposit_authenticated_store_details<S: mosoo_core::type
             authentic_instance.chain_id,
         ))?;
 
-    if args.expected_address != trusted_locker {
+    if !loaded_config
+        .is_trusted_shielded_locker(authentic_instance.chain_id, &args.expected_address)
+    {
         return Err(EtherReceiverError::ContractMismatch {
             expected: trusted_locker,
             actual: args.expected_address,
@@ -2075,7 +2083,10 @@ impl MethLedger {
             .balance_wei
             .checked_add(amount)
             .ok_or(EtherReceiverError::Overflow)?;
-        entry.deposit_count += 1;
+        entry.deposit_count = entry
+            .deposit_count
+            .checked_add(1)
+            .ok_or(EtherReceiverError::Overflow)?;
 
         self.total_supply_wei = self
             .total_supply_wei
@@ -2125,6 +2136,13 @@ impl MethLedger {
             .checked_add(amount_u128)
             .ok_or(EtherReceiverError::Overflow)?;
 
+        let new_deposit_count = self
+            .accounts
+            .get(&receipt.recipient)
+            .map_or(0, |a| a.deposit_count)
+            .checked_add(1)
+            .ok_or(EtherReceiverError::Overflow)?;
+
         // All arithmetic checks passed without overflow: now consume nullifiers atomically.
         commit_ether_nullifiers(store, nullifiers, &statement, receipt.slot)?;
 
@@ -2139,7 +2157,7 @@ impl MethLedger {
             });
 
         entry.balance_wei = new_balance;
-        entry.deposit_count += 1;
+        entry.deposit_count = new_deposit_count;
         self.total_supply_wei = new_supply;
 
         Ok(new_balance)
@@ -2182,15 +2200,19 @@ impl MethLedger {
             return Err(EtherReceiverError::UntrustedInstanceAccount(*instance_pda));
         }
 
-        let expected_checkpoint = loaded_config
+        let has_checkpoint = loaded_config
             .get_trusted_checkpoint(authentic_instance.chain_id)
-            .ok_or_else(|| {
-                EtherReceiverError::AttestationFailed(
-                    "trusted checkpoint root absent from stored configuration for target chain"
-                        .into(),
-                )
-            })?;
-        if authentic_instance.bootstrap_header_hash != expected_checkpoint {
+            .is_some()
+            || loaded_config
+                .trusted_checkpoints_registry
+                .get(&authentic_instance.chain_id)
+                .is_some_and(|s| !s.is_empty());
+        if !has_checkpoint
+            || !loaded_config.is_trusted_checkpoint(
+                authentic_instance.chain_id,
+                &authentic_instance.bootstrap_header_hash,
+            )
+        {
             return Err(EtherReceiverError::AttestationFailed(
                 "authenticated instance bootstrap root does not match pinned trusted checkpoint"
                     .into(),
@@ -2280,6 +2302,9 @@ impl MethLedger {
             });
         }
 
+        if args.secret == [0u8; 32] || args.nullifier_secret == [0u8; 32] {
+            return Err(EtherReceiverError::InvalidShieldedPreimage);
+        }
         let expected_commitment = derive_shielded_commitment(
             &[0u8; 20],
             &verified_wei.to_be_bytes::<32>(),
@@ -2316,6 +2341,13 @@ impl MethLedger {
             .checked_add(amount_u128)
             .ok_or(EtherReceiverError::Overflow)?;
 
+        let new_deposit_count = self
+            .accounts
+            .get(&args.recipient)
+            .map_or(0, |a| a.deposit_count)
+            .checked_add(1)
+            .ok_or(EtherReceiverError::Overflow)?;
+
         commit_ether_nullifiers_with_extra(
             store,
             nullifiers,
@@ -2334,7 +2366,7 @@ impl MethLedger {
                 burn_count: 0,
             });
         entry.balance_wei = new_balance;
-        entry.deposit_count += 1;
+        entry.deposit_count = new_deposit_count;
         self.total_supply_wei = new_supply;
 
         Ok(new_balance)
@@ -2355,6 +2387,15 @@ impl MethLedger {
         }
         if *source_instance == [0u8; 32] {
             return Err(EtherReceiverError::UnauthenticatedSourceInstance);
+        }
+        if !self
+            .config
+            .is_trusted_or_unpinned(chain_id, source_instance)
+        {
+            return Err(EtherReceiverError::UntrustedSourceInstance);
+        }
+        if *burn_secret == [0u8; 32] {
+            return Err(EtherReceiverError::InvalidShieldedPreimage);
         }
         if amount_wei == 0 {
             return Err(EtherReceiverError::BalanceTooLow {
@@ -2546,6 +2587,13 @@ impl MethLedger {
             .checked_add(amount_u128)
             .ok_or(EtherReceiverError::Overflow)?;
 
+        let new_deposit_count = self
+            .accounts
+            .get(&recipient)
+            .map_or(0, |a| a.deposit_count)
+            .checked_add(1)
+            .ok_or(EtherReceiverError::Overflow)?;
+
         if nullifiers.is_used(&statement.statement_id)
             || (statement.subject_key != [0u8; 32] && nullifiers.is_used(&statement.subject_key))
         {
@@ -2568,7 +2616,7 @@ impl MethLedger {
             });
 
         entry.balance_wei = new_balance;
-        entry.deposit_count += 1;
+        entry.deposit_count = new_deposit_count;
 
         self.total_supply_wei = new_supply;
 
@@ -2598,11 +2646,10 @@ impl MethLedger {
         if statement_account.statement.source_instance_pda == [0u8; 32] {
             return Err(EtherReceiverError::UnauthenticatedSourceInstance);
         }
-        let pinned_pda = self
-            .config
-            .get_trusted_instance(statement_account.statement.chain_id)
-            .ok_or(EtherReceiverError::UntrustedSourceInstance)?;
-        if statement_account.statement.source_instance_pda != pinned_pda {
+        if !self.config.is_trusted_instance(
+            statement_account.statement.chain_id,
+            &statement_account.statement.source_instance_pda,
+        ) {
             return Err(EtherReceiverError::UntrustedSourceInstance);
         }
 
@@ -2658,6 +2705,13 @@ impl MethLedger {
             .checked_add(amount_u128)
             .ok_or(EtherReceiverError::Overflow)?;
 
+        let new_deposit_count = self
+            .accounts
+            .get(&recipient)
+            .map_or(0, |a| a.deposit_count)
+            .checked_add(1)
+            .ok_or(EtherReceiverError::Overflow)?;
+
         claim_ether_u256_internal(&statement_account.statement, nullifiers, U256::ZERO)?;
 
         let entry = self
@@ -2671,7 +2725,7 @@ impl MethLedger {
             });
 
         entry.balance_wei = new_balance;
-        entry.deposit_count += 1;
+        entry.deposit_count = new_deposit_count;
 
         self.total_supply_wei = new_supply;
 

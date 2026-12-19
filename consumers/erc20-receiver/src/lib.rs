@@ -444,10 +444,10 @@ pub fn claim_authenticated_pda_u256(
     if statement_account.statement.source_instance_pda == [0u8; 32] {
         return Err(ReceiverError::UnauthenticatedSourceInstance);
     }
-    let pinned_pda = TrustedBridgeConfig::canonical()
-        .get_trusted_instance(statement_account.statement.chain_id)
-        .ok_or(ReceiverError::UntrustedSourceInstance)?;
-    if statement_account.statement.source_instance_pda != pinned_pda {
+    if !TrustedBridgeConfig::canonical().is_trusted_instance(
+        statement_account.statement.chain_id,
+        &statement_account.statement.source_instance_pda,
+    ) {
         return Err(ReceiverError::UntrustedSourceInstance);
     }
     claim_u256_internal(&statement_account.statement, nullifiers, min_amount)
@@ -1644,7 +1644,7 @@ pub fn verify_authenticated_store_erc20_claim_details<S: mosoo_core::types::Acco
         args,
         nullifiers,
         config,
-        false,
+        true,
     )
 }
 
@@ -1674,21 +1674,29 @@ fn verify_authenticated_store_erc20_claim_details_inner<S: mosoo_core::types::Ac
         mosoo_core::verifier::verify_instance_account_authenticity(store, instance_pda)
             .map_err(|e| ReceiverError::AttestationFailed(e.to_string()))?;
 
-    // 3. Guard: Light-client instance must be pinned in program-owned TrustedBridgeConfig
+    // 3. Guard: Chain ID must be supported and instance PDA pinned in program-owned TrustedBridgeConfig
+    if !is_supported_chain_id(authentic_instance.chain_id) {
+        return Err(ReceiverError::WrongChain(authentic_instance.chain_id));
+    }
     if !loaded_config.is_trusted_instance(authentic_instance.chain_id, instance_pda) {
         return Err(ReceiverError::UntrustedInstanceAccount(*instance_pda));
     }
 
-    // 4. Guard: Verify authentic stored instance's bootstrap root matches pinned trusted checkpoint
-    let expected_checkpoint = loaded_config
+    // 4. Guard: Verify authentic stored instance's bootstrap root matches pinned trusted checkpoint(s)
+    let has_checkpoint = loaded_config
         .get_trusted_checkpoint(authentic_instance.chain_id)
-        .ok_or_else(|| {
-            ReceiverError::AttestationFailed(
-                "trusted checkpoint root absent from stored configuration for target chain".into(),
-            )
-        })?;
+        .is_some()
+        || loaded_config
+            .trusted_checkpoints_registry
+            .get(&authentic_instance.chain_id)
+            .is_some_and(|s| !s.is_empty());
 
-    if authentic_instance.bootstrap_header_hash != expected_checkpoint {
+    if !has_checkpoint
+        || !loaded_config.is_trusted_checkpoint(
+            authentic_instance.chain_id,
+            &authentic_instance.bootstrap_header_hash,
+        )
+    {
         return Err(ReceiverError::AttestationFailed(
             "authenticated instance bootstrap root does not match pinned trusted checkpoint".into(),
         ));
@@ -1795,8 +1803,8 @@ fn verify_authenticated_store_erc20_claim_details_inner<S: mosoo_core::types::Ac
             if args.expected_deposit_contract == [0u8; 20] {
                 return Err(ReceiverError::DepositBackingRequired);
             }
-            if *deposit_contract != trusted_locker
-                || args.expected_deposit_contract != trusted_locker
+            if *deposit_contract != args.expected_deposit_contract
+                || !loaded_config.is_trusted_shielded_locker(chain_id, deposit_contract)
             {
                 return Err(ReceiverError::DepositContractMismatch {
                     expected: trusted_locker,
@@ -2145,7 +2153,10 @@ impl Erc20Ledger {
             .balance
             .checked_add(amount)
             .ok_or(ReceiverError::Overflow)?;
-        entry.deposit_count += 1;
+        entry.deposit_count = entry
+            .deposit_count
+            .checked_add(1)
+            .ok_or(ReceiverError::Overflow)?;
 
         let supply = self.total_supplies.entry(claim.token_contract).or_insert(0);
         *supply = supply.checked_add(amount).ok_or(ReceiverError::Overflow)?;
@@ -2197,10 +2208,17 @@ impl Erc20Ledger {
             .checked_add(amount_u128)
             .ok_or(ReceiverError::Overflow)?;
 
+        let key = (token, recipient);
+        let new_deposit_count = self
+            .accounts
+            .get(&key)
+            .map_or(0, |a| a.deposit_count)
+            .checked_add(1)
+            .ok_or(ReceiverError::Overflow)?;
+
         // All arithmetic checks passed without overflow: now consume nullifiers atomically.
         commit_erc20_nullifiers(store, nullifiers, &statement, current_slot)?;
 
-        let key = (token, recipient);
         let entry = self.accounts.entry(key).or_insert_with(|| Erc20Account {
             token,
             owner: recipient,
@@ -2210,7 +2228,7 @@ impl Erc20Ledger {
         });
 
         entry.balance = new_balance;
-        entry.deposit_count += 1;
+        entry.deposit_count = new_deposit_count;
         self.total_supplies.insert(token, new_supply);
 
         Ok(verified_amount)
@@ -2248,19 +2266,26 @@ impl Erc20Ledger {
             mosoo_core::verifier::verify_instance_account_authenticity(store, instance_pda)
                 .map_err(|e| ReceiverError::AttestationFailed(e.to_string()))?;
 
+        if !is_supported_chain_id(authentic_instance.chain_id) {
+            return Err(ReceiverError::WrongChain(authentic_instance.chain_id));
+        }
         if !loaded_config.is_trusted_instance(authentic_instance.chain_id, instance_pda) {
             return Err(ReceiverError::UntrustedInstanceAccount(*instance_pda));
         }
 
-        let expected_checkpoint = loaded_config
+        let has_checkpoint = loaded_config
             .get_trusted_checkpoint(authentic_instance.chain_id)
-            .ok_or_else(|| {
-                ReceiverError::AttestationFailed(
-                    "trusted checkpoint root absent from stored configuration for target chain"
-                        .into(),
-                )
-            })?;
-        if authentic_instance.bootstrap_header_hash != expected_checkpoint {
+            .is_some()
+            || loaded_config
+                .trusted_checkpoints_registry
+                .get(&authentic_instance.chain_id)
+                .is_some_and(|s| !s.is_empty());
+        if !has_checkpoint
+            || !loaded_config.is_trusted_checkpoint(
+                authentic_instance.chain_id,
+                &authentic_instance.bootstrap_header_hash,
+            )
+        {
             return Err(ReceiverError::AttestationFailed(
                 "authenticated instance bootstrap root does not match pinned trusted checkpoint"
                     .into(),
@@ -2365,6 +2390,9 @@ impl Erc20Ledger {
         }
 
         // Verify commitment preimage binds (token_contract, verified_amount, secret, nullifier_secret)
+        if args.secret == [0u8; 32] || args.nullifier_secret == [0u8; 32] {
+            return Err(ReceiverError::InvalidShieldedPreimage);
+        }
         let expected_commitment = derive_shielded_commitment(
             &token_contract,
             &verified_amount.to_be_bytes::<32>(),
@@ -2404,6 +2432,14 @@ impl Erc20Ledger {
             .checked_add(amount_u128)
             .ok_or(ReceiverError::Overflow)?;
 
+        let key = (token_contract, args.recipient);
+        let new_deposit_count = self
+            .accounts
+            .get(&key)
+            .map_or(0, |a| a.deposit_count)
+            .checked_add(1)
+            .ok_or(ReceiverError::Overflow)?;
+
         // Commit statement + subject PDAs and claim_nullifier PDA atomically
         commit_erc20_nullifiers_with_extra(
             store,
@@ -2413,7 +2449,6 @@ impl Erc20Ledger {
             Some((claim_nullifier_pda, claim_nullifier, commitment)),
         )?;
 
-        let key = (token_contract, args.recipient);
         let entry = self.accounts.entry(key).or_insert_with(|| Erc20Account {
             token: token_contract,
             owner: args.recipient,
@@ -2422,7 +2457,7 @@ impl Erc20Ledger {
             burn_count: 0,
         });
         entry.balance = new_balance;
-        entry.deposit_count += 1;
+        entry.deposit_count = new_deposit_count;
         self.total_supplies.insert(token_contract, new_supply);
 
         Ok(verified_amount)
@@ -2444,6 +2479,15 @@ impl Erc20Ledger {
         }
         if *source_instance == [0u8; 32] {
             return Err(ReceiverError::UnauthenticatedSourceInstance);
+        }
+        if !self
+            .config
+            .is_trusted_or_unpinned(chain_id, source_instance)
+        {
+            return Err(ReceiverError::UntrustedSourceInstance);
+        }
+        if *burn_secret == [0u8; 32] {
+            return Err(ReceiverError::InvalidShieldedPreimage);
         }
         if *token == [0u8; 20] {
             return Err(ReceiverError::ZeroAddress);
@@ -2645,6 +2689,14 @@ impl Erc20Ledger {
             .checked_add(amount_u128)
             .ok_or(ReceiverError::Overflow)?;
 
+        let key = (token_contract, recipient);
+        let new_deposit_count = self
+            .accounts
+            .get(&key)
+            .map_or(0, |a| a.deposit_count)
+            .checked_add(1)
+            .ok_or(ReceiverError::Overflow)?;
+
         if nullifiers.is_used(&statement.statement_id)
             || (statement.subject_key != [0u8; 32] && nullifiers.is_used(&statement.subject_key))
         {
@@ -2656,7 +2708,6 @@ impl Erc20Ledger {
             nullifiers.mark_used(statement.subject_key);
         }
 
-        let key = (token_contract, recipient);
         let entry = self.accounts.entry(key).or_insert_with(|| Erc20Account {
             token: token_contract,
             owner: recipient,
@@ -2665,7 +2716,7 @@ impl Erc20Ledger {
             burn_count: 0,
         });
         entry.balance = new_balance;
-        entry.deposit_count += 1;
+        entry.deposit_count = new_deposit_count;
 
         self.total_supplies.insert(token_contract, new_supply);
 
@@ -2697,11 +2748,10 @@ impl Erc20Ledger {
         if statement_account.statement.source_instance_pda == [0u8; 32] {
             return Err(ReceiverError::UnauthenticatedSourceInstance);
         }
-        let pinned_pda = self
-            .config
-            .get_trusted_instance(statement_account.statement.chain_id)
-            .ok_or(ReceiverError::UntrustedSourceInstance)?;
-        if statement_account.statement.source_instance_pda != pinned_pda {
+        if !self.config.is_trusted_instance(
+            statement_account.statement.chain_id,
+            &statement_account.statement.source_instance_pda,
+        ) {
             return Err(ReceiverError::UntrustedSourceInstance);
         }
 
@@ -2760,9 +2810,16 @@ impl Erc20Ledger {
             .checked_add(amount_u128)
             .ok_or(ReceiverError::Overflow)?;
 
+        let key = (token, recipient);
+        let new_deposit_count = self
+            .accounts
+            .get(&key)
+            .map_or(0, |a| a.deposit_count)
+            .checked_add(1)
+            .ok_or(ReceiverError::Overflow)?;
+
         claim_u256_internal(&statement_account.statement, nullifiers, U256::ZERO)?;
 
-        let key = (token, recipient);
         let entry = self.accounts.entry(key).or_insert_with(|| Erc20Account {
             token,
             owner: recipient,
@@ -2771,7 +2828,7 @@ impl Erc20Ledger {
             burn_count: 0,
         });
         entry.balance = new_balance;
-        entry.deposit_count += 1;
+        entry.deposit_count = new_deposit_count;
 
         self.total_supplies.insert(token, new_supply);
 
@@ -2821,7 +2878,10 @@ impl Erc20Ledger {
             .balance
             .checked_add(amount)
             .ok_or(ReceiverError::Overflow)?;
-        entry.deposit_count += 1;
+        entry.deposit_count = entry
+            .deposit_count
+            .checked_add(1)
+            .ok_or(ReceiverError::Overflow)?;
 
         let supply = self.total_supplies.entry(claim.token_contract).or_insert(0);
         *supply = supply.checked_add(amount).ok_or(ReceiverError::Overflow)?;
@@ -2918,7 +2978,7 @@ impl Erc20Ledger {
         if !is_supported_chain_id(chain_id) {
             return Err(ReceiverError::WrongChain(chain_id));
         }
-        if *eth_recipient == [0u8; 20] {
+        if *token == [0u8; 20] || *eth_recipient == [0u8; 20] {
             return Err(ReceiverError::ZeroAddress);
         }
         if amount == 0 {

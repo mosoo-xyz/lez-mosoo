@@ -1835,3 +1835,45 @@ fn test_meth_burn_shielded_replay_and_transfer_overflow_preserves_balances() {
     );
     assert_eq!(ledger.get_balance(&alice), 600);
 }
+
+#[test]
+fn test_meth_shielded_zero_burn_secret_and_untrusted_source_rejected() {
+    use mosoo_core::types::{CANONICAL_SEPOLIA_MOSOO_INSTANCE, ETH_SEPOLIA_CHAIN_ID};
+
+    let mut ledger = MethLedger::new();
+    let alice = [0x22; 32];
+    ledger.accounts.insert(
+        alice,
+        MethAccount {
+            owner: alice,
+            balance_wei: 1_000,
+            deposit_count: 1,
+            burn_count: 0,
+        },
+    );
+    ledger.total_supply_wei = 1_000;
+
+    // 1. Zero burn_secret rejected cleanly.
+    assert_eq!(
+        ledger.burn_shielded_meth(
+            ETH_SEPOLIA_CHAIN_ID,
+            &CANONICAL_SEPOLIA_MOSOO_INSTANCE,
+            &alice,
+            100,
+            &[0u8; 32],
+        ),
+        Err(EtherReceiverError::InvalidShieldedPreimage)
+    );
+
+    // 2. Untrusted source instance rejected on pinned chain.
+    assert_eq!(
+        ledger.burn_shielded_meth(
+            ETH_SEPOLIA_CHAIN_ID,
+            &[0x99u8; 32],
+            &alice,
+            100,
+            &[0x55u8; 32],
+        ),
+        Err(EtherReceiverError::UntrustedSourceInstance)
+    );
+}
