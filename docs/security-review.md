@@ -26,10 +26,10 @@ This document describes the core security invariants enforced by Mosoo (`mosoo-c
 - **Local Transaction Signing (`mosoo-daemon` & `mosoo-cli`):** Private keys stay inside `alloy::signers::local::PrivateKeySigner`; only caller addresses and signatures cross RPC boundaries, never raw secrets.
 - **Fail-Closed Period Transitions:** Syncing across 8,192-slot sync-committee periods requires `/light_client/updates` with `next_sync_committee` proof branches; the daemon refuses fallback to `/light_client/finality_update` without committee handoff data.
 - **Escrow Vault Hardening (`contracts/MosooLocker.sol`):**
-  - Contract-scoped EIP-712 `DOMAIN_SEPARATOR` (`chainId` + `verifyingContract`) and `M-of-N` quorum signatures (Sepolia v2 commissioned at `2-of-2`) with EIP-2 low-`s` enforcement and non-zero signer checks.
+  - Contract-scoped EIP-712 `DOMAIN_SEPARATOR` (`chainId` + `verifyingContract`) and `M-of-N` quorum signatures (Sepolia v4 commissioned at `2-of-2`) with EIP-2 low-`s` enforcement and non-zero signer checks.
   - Default-enabled token allowlist (`tokenAllowlistEnabled = true`), fee-on-transfer balance-delta verification, and safe staticcall balance checks.
   - `executedBurns` and permanent `cancelledBurns` nullifier mappings.
-  - Rolling 24-hour withdrawal caps with bounded cleanup (`MAX_CLEANUP_BATCH = 32`), 24-hour queue + Guardian veto (`>= 10 ETH`), 24-hour `attesterAuthority` delay, two-step ownership handover, and 48-hour multisig governance timelocks (`GOVERNANCE_TIMELOCK_DELAY = 2 days`).
+  - Rolling 24-hour withdrawal caps with bounded cleanup (`MAX_CLEANUP_BATCH = 32`), 24-hour queue + Guardian veto (`>= 10 ETH`), 48-hour `attesterAuthority` delay (`AUTHORITY_CHANGE_DELAY = 2 days`), two-step ownership handover, and 48-hour multisig governance timelocks (`GOVERNANCE_TIMELOCK_DELAY = 2 days`).
 
 ---
 

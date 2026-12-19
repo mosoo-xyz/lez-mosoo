@@ -1970,7 +1970,7 @@ pub fn claim_authenticated_store_u256<S: mosoo_core::types::AccountStore>(
     Ok(verified_val)
 }
 
-/// Derives the canonical 32-byte burn identifier matching `MosooLocker.sol:unlockERC20`:
+/// Derives the legacy V1 32-byte ERC-20 burn identifier (superseded in v5 by `derive_burn_erc20_id_v2` / `unlockERC20WithInstance`):
 /// `keccak256(abi.encodePacked("mosoo_burn_erc20_v1", block.chainid, token, lezOwner, recipient, amount, burnNonce, lezSlot))`
 pub fn derive_burn_erc20_id(
     chain_id: u64,
@@ -2034,8 +2034,7 @@ pub struct Erc20Account {
     pub burn_count: u64,
 }
 
-/// An immutable, cryptographically verifiable Burn Receipt generated on LEZ for ERC-20 tokens.
-/// This receipt is presented to Ethereum `MosooLocker.sol:unlockERC20` to release locked tokens.
+/// Burn Receipt generated on LEZ for ERC-20 redemptions (V2 settlements use `derive_burn_erc20_id_v2` or ZK burn journals).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Erc20BurnReceipt {
     /// Canonical burn identifier: keccak256("mosoo_burn_erc20_v1" || chain_id || token || lez_owner || eth_recipient || amount || burn_nonce || slot)

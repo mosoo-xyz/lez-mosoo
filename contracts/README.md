@@ -35,17 +35,17 @@ The core vault and settlement contract deployed on Ethereum (Mainnet / Sepolia /
   - **Asymmetric Hybrid Trust Model**:
     - **Inbound (ETH -> LEZ)**: Consensus tracking and MPT receipt inclusion proof verification inside the zkVM guest on LEZ.
     - **Outbound (LEZ -> ETH)**: Multi-layered witness-attested committee settlement with defense-in-depth:
-      1. Multi-signer committee quorum (`unlockETHWithQuorum`, `unlockERC20WithQuorum`) requiring $M$-of-$N$ threshold signatures from authorized committee members.
+      1. Multi-signer committee quorum (`unlockETHWithInstanceAndQuorum`, `unlockERC20WithInstanceAndQuorum`, `unlockShieldedETH`, `unlockShieldedERC20`) requiring $M$-of-$N$ threshold signatures from authorized committee members (sunsettable permanently via `enableZkOnlyMode()` in v5 source).
       2. EIP-712 structured data signing with strict domain separation and contract address binding.
       3. Replay nullifier registry (`executedBurns[burnId]`).
       4. Rolling 24-hour daily withdrawal limits (`dailyWithdrawalLimitETH`, `dailyWithdrawalLimitERC20`) bounding maximum outflow velocity.
       5. Mandatory 24-hour timelock queue for large withdrawals ($\ge 10$ ETH).
       6. Permanent Guardian & Owner cancellation veto (`cancelledBurns[burnId]`), strictly preventing re-queueing of vetoed withdrawals.
-      7. Mandatory 24-hour timelock on updating `attesterAuthority` or modifying committee quorum.
+      7. Mandatory 48-hour (`2 days`) timelock on updating `attesterAuthority`, `guardian`, daily limits, or modifying committee quorum (`AUTHORITY_CHANGE_DELAY` / `GOVERNANCE_TIMELOCK_DELAY`).
     - **Trust Boundary Note**: Outbound withdrawals rely on the threshold attester committee ($M$-of-$N$ quorum). Verifying LEZ consensus and zk-state proofs directly on Ethereum L1 without attesters is slated for future protocol phases (which requires deploying an on-chain zk-SNARK / Groth16 verifier contract on Ethereum).
   - `ReentrancyGuard` protection against recursive calls across deposit and unlock flows.
   - Safe token transfer checks: strict contract existence checks (`token.code.length > 0`) preventing phantom transfers on EOAs.
-  - Fee-on-transfer protection via before/after balance differentials on `depositERC20`.
+  - Fee-on-transfer protection via before/after balance differentials on `depositERC20` and `depositShieldedERC20`.
   - Signature malleability protection: strict EIP-2 upper-bound checks on `s` values.
   - 1:1 asset backing invariance: `totalLockedETH == active_mETH_supply_on_LEZ`.
   - Vault accounting invariants: checks `totalLockedETH < amount || address(this).balance < amount` prior to ETH release.

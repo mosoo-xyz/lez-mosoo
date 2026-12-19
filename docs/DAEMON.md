@@ -38,6 +38,7 @@ mosoo-daemon [OPTIONS]
 | `--poll-interval-secs <N>` | `POLL_INTERVAL_SECS` | `60` | Base polling interval in seconds |
 | `--log-format <FORMAT>` | `LOG_FORMAT` | `json` | Structured logs: `json` (production) or `pretty` |
 | `--log-level <FILTER>` | `RUST_LOG` | `mosoo_daemon=info,warn` | `tracing`-compatible log filter string |
+| `--health-port <PORT>` | `MOSOO_HEALTH_PORT` | — | Optional HTTP server exposing `/healthz`, `/readyz`, and `/metrics` (disabled when unset) |
 
 ---
 

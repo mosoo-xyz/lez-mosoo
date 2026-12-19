@@ -9,16 +9,17 @@ pragma solidity ^0.8.20;
  * @dev Bridge Trust Model & Security Invariants:
  * 1. Inbound Bridge (Ethereum -> LEZ): 100% Trustless. Verified inside LEZ zkVM/runtime
  *    using Merkle-Patricia Trie proofs against Ethereum consensus sync committee roots (Logos RFP-021).
- * 2. Outbound Bridge (LEZ -> Ethereum): Witness-attested settlement model with multi-layered defense-in-depth:
+ * 2. Outbound Bridge (LEZ -> Ethereum): Witness-attested settlement and Groth16 ZK verification with multi-layered defense-in-depth:
  *    - Strict EIP-712 structured data and domain separation binding verifyingContract `address(this)`.
  *    - Replay protection via cryptographic `executedBurns[burnId]` nullifier registry.
  *    - Rolling 24-hour daily volume limits (`dailyWithdrawalLimitETH`, `dailyWithdrawalLimitERC20`).
- *    - Mandatory 24-hour timelock delay for large withdrawals (`>= 10 ether`).
- *    - Emergency pause (`pause()`) and Guardian veto (`cancelQueuedWithdrawal()`).
- * 3. Dual-Asset Settlement: Complete support for native ETH (`depositETH`, `unlockETH`) and
- *    ERC-20 tokens (`depositERC20`, `unlockERC20`).
+ *    - Mandatory 24-hour timelock delay for large withdrawals (`>= 10 ether` or configured ERC-20 thresholds).
+ *    - Emergency pause (`emergencyPause()`, `emergencyPauseToken()`) and Guardian veto (`cancelQueuedWithdrawal()`).
+ * 3. Dual-Asset Settlement: Support for native ETH (`depositETH`, `depositShieldedETH`, `unlockETHWithInstance`, `unlockShieldedETH`) and
+ *    ERC-20 tokens (`depositERC20`, `depositShieldedERC20`, `unlockERC20WithInstance`, `unlockShieldedERC20`) plus `unlockShieldedWithZkProof`
+ *    (legacy V1 `unlockETH` / `unlockERC20` routes without `sourceInstance` are permanently retired in v5).
  * 4. Signature Malleability Protection: Enforces strict EIP-2 upper-bound checks on `s` values.
- * 5. Fee-on-Transfer Protection: Uses before/after balance differentials on `depositERC20`.
+ * 5. Fee-on-Transfer Protection: Uses before/after balance differentials on `depositERC20` and `depositShieldedERC20`.
  * 6. Reentrancy Protection: Custom non-reentrant mutex guarding all state-mutating deposit and unlock paths.
  * 7. Two-Step Ownership: Enforces `transferOwnership` + `acceptOwnership` preventing accidental contract loss.
  */

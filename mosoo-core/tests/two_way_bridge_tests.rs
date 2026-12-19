@@ -7,7 +7,7 @@
 //! 4. 1:1 synthetic `mETH` minting on Logos Execution Zone
 //! 5. Intra-LEZ `mETH` peer-to-peer transfers
 //! 6. `mETH` burn on LEZ producing cryptographic `BurnReceipt`
-//! 7. Ethereum `MosooLocker.sol:unlockETH` verification & fund release
+//! 7. Ethereum `MosooLocker.sol` (`unlockETHWithInstance` / `unlockShieldedETH` / `unlockShieldedWithZkProof`) verification & release
 //! 8. Cross-chain invariant and replay resistance enforcement
 
 use alloy_primitives::U256;
@@ -628,7 +628,7 @@ impl MockEthereumLocker {
         self.cancelled_burns.insert(burn_id);
     }
 
-    /// Simulates `unlockETH(bytes32 burnId, uint256 amount, address recipient, ...)`
+    /// Simulates Ethereum L1 ETH burn unlock and accounting checks (`unlockETHWithInstance` model)
     fn unlock_eth(
         &mut self,
         burn_id: [u8; 32],
@@ -649,7 +649,7 @@ impl MockEthereumLocker {
         )
     }
 
-    /// Simulates `unlockETH` with timestamp check for large withdrawal queue and daily rate limit
+    /// Simulates L1 ETH unlock with timestamp check for large withdrawal queue and daily rate limit
     #[allow(clippy::too_many_arguments)]
     fn unlock_eth_with_time(
         &mut self,
@@ -759,7 +759,7 @@ impl MockEthereumLocker {
         Ok(())
     }
 
-    /// Simulates `unlockERC20` with continuous 24h rolling rate limit
+    /// Simulates L1 ERC-20 unlock with continuous 24h rolling rate limit
     #[allow(clippy::too_many_arguments)]
     fn unlock_erc20_with_time(
         &mut self,
@@ -846,7 +846,7 @@ impl MockEthereumLocker {
         Ok(())
     }
 
-    /// Simulates `unlockERC20(bytes32 burnId, address token, uint256 amount, ...)`
+    /// Simulates Ethereum L1 ERC-20 burn unlock and accounting checks (`unlockERC20WithInstance` model)
     #[allow(clippy::too_many_arguments)]
     fn unlock_erc20(
         &mut self,
@@ -1161,7 +1161,7 @@ fn test_full_two_way_erc20_bridge_lifecycle_usdc_to_lez_and_back() {
     assert_eq!(lez_ledger.get_total_supply(&usdc_token), 300_000_000);
     assert_eq!(lez_ledger.get_total_burned(&usdc_token), 700_000_000);
 
-    // 6. Present Erc20BurnReceipt to Ethereum MosooLocker.unlockERC20
+    // 6. Present Erc20BurnReceipt to simulated Ethereum L1 locker unlock path
     let unlock_res = eth_locker.unlock_erc20(
         burn_receipt.burn_id,
         burn_receipt.token,

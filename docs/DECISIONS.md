@@ -204,7 +204,7 @@ Binding a nullifier to predicate thresholds lets an attacker replay the same eve
 Outbound settlement from LEZ back to Ethereum (`contracts/MosooLocker.sol`) cannot yet verify LEZ Bedrock consensus state directly on L1 without an L1 ZK verifier contract, so outbound unlocks must limit operator risk defensively.
 
 ### Decision & Known Boundaries
-- Outbound `unlockShieldedETH` / `unlockETH` routes require `M-of-N` EIP-712 attester signatures (live Sepolia v2 commissioned at `2-of-2`), EIP-2 low-`s` checks, contract-scoped `DOMAIN_SEPARATOR`, `executedBurns` nullifiers, rolling 24h withdrawal rate limits (`MAX_CLEANUP_BATCH = 32`), 24h queue + Guardian veto for large withdrawals (`>= 10 ETH`), 24h `attesterAuthority` delay, and 48h multisig governance timelocks (`GOVERNANCE_TIMELOCK_DELAY = 2 days`).
+- Outbound `unlockShieldedETH` / `unlockETHWithInstance` routes require `M-of-N` EIP-712 attester signatures (live Sepolia v4 commissioned at `2-of-2`; legacy V1 routes retired in v5 source alongside `unlockShieldedWithZkProof`), EIP-2 low-`s` checks, contract-scoped `DOMAIN_SEPARATOR`, `executedBurns` nullifiers, rolling 24h withdrawal rate limits (`MAX_CLEANUP_BATCH = 32`), 24h queue + Guardian veto for large withdrawals (`>= 10 ETH` or configured ERC-20 thresholds), and 48h `attesterAuthority` / multisig governance timelocks (`AUTHORITY_CHANGE_DELAY = 2 days`, `GOVERNANCE_TIMELOCK_DELAY = 2 days`).
 - Inbound RFP-021 acceptance remains completely independent of outbound `MosooLocker` bridge assumptions.
 
 ---

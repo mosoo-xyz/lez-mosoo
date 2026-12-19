@@ -8,7 +8,7 @@ Demonstrates cross-chain bridge lifecycle across Ethereum and Logos Execution Zo
 4. Mint synthetic mETH on LEZ
 5. Peer-to-peer mETH transfer on LEZ
 6. Burn mETH on LEZ -> generates BurnReceipt
-7. Unlock real ETH on Ethereum (MosooLocker.sol:unlockETH)
+7. Unlock real ETH on Ethereum (MosooLocker.sol:unlockShieldedETH / unlockETHWithInstance)
 8. Invariant verification & replay protection
 
 Usage:

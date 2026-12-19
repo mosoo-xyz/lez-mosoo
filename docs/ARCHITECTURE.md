@@ -25,7 +25,7 @@ Mosoo is a trustless, modular state attestation protocol designed natively for t
 │   │   1. BeginUpdate  ──► 2. MillerUpdate ──► 3. FinishUpdate           │   │
 │   │   (see BENCHMARKS.md & local_simulation.txt for cycle measurements) │   │
 │   │                                                                     │   │
-│   │ Authenticated Light-Client State (PDA: ["mosoo_instance", id])      │   │
+│   │ Authenticated Light-Client State (["mosoo_instance", chain, id])    │   │
 │   │   ├── Current & Next Sync Committee Public Key Commitments          │   │
 │   │   └── Finalized Header Records (slot, state_root, receipts_root)    │   │
 │   └─────────────────────────────────────────────────────────────────────┘   │
@@ -161,10 +161,10 @@ Mosoo utilizes deterministic Program Derived Addresses (PDAs) under `MOSOO_PROGR
 
 | Account Type | Seed Derivation | Description |
 |---|---|---|
-| `InstanceAccount` | `["mosoo_instance", instance_id]` | Stores genesis roots, current/next sync committee roots, and weak subjectivity boundaries. |
-| `HeaderRecord` | `["header", instance_id, slot_le8]` | Stores verified block roots (`state_root`, `receipts_root`, `execution_block_hash`). |
-| `JobAccount` | `["update_job", instance_id, update_slot_le8]` | Stores intermediate BLS accumulator state between `BeginUpdate`, `MillerUpdate`, and `FinishUpdate`. |
-| `NullifierAccount` | `["nullifier", statement_id]` | Created by consuming contracts to ensure single-use execution of verified statements. |
+| `InstanceAccount` | `["mosoo_instance", chain_id_le8, instance_id]` | Stores genesis roots, current/next sync committee roots, and weak subjectivity boundaries. |
+| `HeaderRecord` | `["mosoo_header", chain_id_le8, slot_le8]` (`["mosoo_hdr", instance_id, slot_le8]` in LEZ `v0.3.1`) | Stores verified block roots (`state_root`, `receipts_root`, `execution_block_hash`). |
+| `JobAccount` | `["mosoo_job", instance_pda, nonce_le8]` (`["mosoo_job", instance_id, job_id]` in `v0.3.1`) | Stores intermediate BLS accumulator state between `BeginUpdate`, `MillerUpdate`, and `FinishUpdate`. |
+| `NullifierAccount` | `["nullifier", statement_id]` (`erc20-receiver`) / `["ether_nullifier", statement_id]` (`ether-receiver`) | Created by consuming contracts to ensure single-use execution of verified statements. |
 
 All state access scales strictly $O(1)$ via direct PDA addressability, with zero storage-dependent loops or tree degradation.
 
@@ -177,7 +177,7 @@ The background daemon operates continuously to keep LEZ light-client instances s
 - **Randomized Polling Jitter:** Enforces randomized submission deferral (`1.0x` to `2.5x` poll interval) to avoid synchronized bursts across independent relayers.
 - **Pre-Submission Idempotency Check:** Checks whether a finalized slot has already been processed before submitting updates.
 - **Logos Core Verified Proxy:** Supports routing requests through a configured Logos Ethereum Core proxy endpoint (`LOGOS_ETHEREUM_CORE_RPC` / `--logos-ethereum-core-rpc`).
-- **Structured Telemetry (`tracing`):** Emits structured JSON or pretty logs via `tracing-subscriber` (note: a dedicated HTTP Prometheus `/metrics` endpoint is on the production roadmap and not exposed in `daemon/src/main.rs` today).
+- **Structured Telemetry (`tracing`) & Health Server:** Emits structured JSON or pretty logs via `tracing-subscriber`, and optionally serves `/healthz`, `/readyz`, and `/metrics` over HTTP when `--health-port` (`MOSOO_HEALTH_PORT`) is configured.
 
 ---
 
@@ -188,5 +188,5 @@ Reference consumer contracts (`erc20-receiver` and `ether-receiver`) demonstrate
 2. Consumer executes Cross-Program Invocation (CPI) into Mosoo verifier (`verify_statement`).
 3. Mosoo verifies the MPT inclusion proof against the authenticated `HeaderRecord` and evaluates the predicate in-transaction (< 118,500 gas, ~140,000 zkVM cycles).
 4. Consumer checks that `statement.chain_id == EXPECTED_CHAIN_ID` and `statement.predicate_holds == true`.
-5. Consumer creates `NullifierAccount(["nullifier", statement_id])`; if the nullifier already exists, the transaction reverts atomically.
+5. Consumer creates its nullifier PDA (`["nullifier", statement_id]` in `erc20-receiver`, `["ether_nullifier", statement_id]` in `ether-receiver`); if the nullifier already exists, the transaction reverts atomically.
 6. Consumer completes the authorized business action (mints equivalent tokens or credits native ledger).

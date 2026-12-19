@@ -300,7 +300,7 @@ $$\text{Locked on Ethereum Escrow} \equiv \text{Active Supply on LEZ}$$
 │                                                  transfer_meth() (LEZ P2P)  │
 │                                                          │                  │
 │                                                          ▼                  │
-│  unlockETH* / v2 unlockShieldedETH ◄──(Burn)──── burn_meth()                │
+│  unlockShieldedETH / unlockShieldedWithZkProof ◄──(Burn)── burn_meth()     │
 └─────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -363,49 +363,54 @@ let burn_receipt = ledger.burn_tokens(
 
 ### 5.3 Cryptographic Burn ID & Ethereum Unlock (`MosooLocker.sol`)
 
-The `BurnReceipt` derives a collision-resistant 32-byte identifier using exact cryptographic byte-alignment with Solidity's `keccak256(abi.encodePacked(...))`:
+The `BurnReceipt` / V2 burn derivation aligns byte-for-byte with Solidity's `keccak256(abi.encodePacked(...))`, binding `sourceInstance` to isolate coexisting light-client instances (legacy V1 `unlockETH` / `unlockERC20` routes without `sourceInstance` are retired in `MosooLocker.sol` v5 source):
 
-- **Native ETH (`derive_burn_id` / 145 bytes packed):**
+- **Native ETH V2 (`derive_burn_id_v2` / 177 bytes packed):**
   ```text
   keccak256(
-    "mosoo_burn_v1" || chain_id (uint256) || lez_owner (bytes32) ||
-    eth_recipient (address) || amount_wei (uint256) || burn_nonce (uint64) || lez_slot (uint64)
-  )
-  ```
-- **ERC-20 (`derive_burn_erc20_id` / 171 bytes packed):**
-  ```text
-  keccak256(
-    "mosoo_burn_erc20_v1" || chain_id (uint256) || token_contract (address) ||
-    lez_owner (bytes32) || eth_recipient (address) || amount (uint256) ||
+    "mosoo_burn_v2" || chain_id (uint256) || source_instance (bytes32) ||
+    lez_owner (bytes32) || eth_recipient (address) || amount_wei (uint256) ||
     burn_nonce (uint64) || lez_slot (uint64)
   )
   ```
+- **ERC-20 V2 (`derive_burn_erc20_id_v2` / 197 bytes packed):**
+  ```text
+  keccak256(
+    "mosoo_burn_erc20_v2" || chain_id (uint256) || source_instance (bytes32) ||
+    token_contract (address) || lez_owner (bytes32) || eth_recipient (address) ||
+    amount (uint256) || burn_nonce (uint64) || lez_slot (uint64)
+  )
+  ```
 
-On the Ethereum EVM side, `MosooLocker.sol` verifies the attested burn and releases escrowed funds:
+On Ethereum L1, `MosooLocker.sol` verifies either attester quorum signatures or a RISC Zero outbound Groth16 proof before releasing escrowed funds:
 
 ```solidity
-// Native ETH Unlock
-function unlockETH(
+// Instance-bound Native ETH Quorum Unlock (2-of-2 on Sepolia v4; sunsettable via enableZkOnlyMode)
+function unlockETHWithInstanceAndQuorum(
     bytes32 burnId,
-    bytes32 lezBurner,
-    address payable recipient,
-    uint256 amountWei,
-    uint64 burnNonce,
-    uint64 lezSlot,
-    bytes calldata signature
-) external nonReentrant;
-
-// ERC-20 Unlock
-function unlockERC20(
-    bytes32 burnId,
-    address token,
-    bytes32 lezBurner,
-    address recipient,
+    bytes32 sourceInstance,
     uint256 amount,
+    address payable recipient,
+    bytes32 lezOwner,
     uint64 burnNonce,
     uint64 lezSlot,
-    bytes calldata signature
-) external nonReentrant;
+    bytes[] calldata signatures
+) external;
+
+// Shielded Quorum Unlock (no L1 lezOwner / nonce / slot leakage)
+function unlockShieldedETH(
+    bytes32 burnNullifier,
+    bytes32 sourceInstance,
+    uint256 amount,
+    address payable recipient,
+    bytes[] calldata signatures
+) external;
+
+// Trustless ZK Proof Unlock (verified via MosooZkBurnVerifier.sol)
+function unlockShieldedWithZkProof(
+    bytes calldata seal,
+    bytes calldata journal
+) external;
 ```
 
 **Security Guarantees on Ethereum:**

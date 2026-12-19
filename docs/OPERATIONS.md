@@ -25,7 +25,7 @@ Mosoo strictly separates network-wide anchor observations from per-instance trac
   - `register_trusted_instance(chain_id, instance_pda)`: Whitelists a canonical instance PDA.
   - `register_trusted_locker(chain_id, locker_address)`: Whitelists an authentic Ethereum deposit locker.
   - `allow_token(chain_id, token_address)`: Whitelists an ERC-20 token for trustless cross-chain minting.
-  - `pause() / unpause()`: Emergency circuit breaker.
+  - Emergency circuit breaking on Ethereum L1 uses `MosooLocker.emergencyPause()` / `emergencyPauseToken()`.
 
 ### 1.3 Multi-Instance Coexistence & Checkpoint Registries (RFP-021 Functionality #15)
 To support multiple coexisting light-client instances per network (e.g. parallel instances for distinct applications, testing, or multi-period tracking), `TrustedBridgeConfig` maintains multi-registries:
@@ -93,17 +93,17 @@ To eliminate single-key compromise risks, all administrative changes to `MosooLo
 
 | Parameter / Action | Delay | Enforced By |
 | :--- | :--- | :--- |
-| Attester Authority Rotation | 2 days (172,800s) | `MosooLocker.initiateAttesterUpdate` |
-| Guardian Authority Rotation | 2 days (172,800s) | `MosooLocker.initiateGuardianUpdate` |
-| Quorum Threshold Modification | 2 days (172,800s) | `MosooLocker.initiateQuorumUpdate` |
-| Daily Rate Limit Adjustment | 2 days (172,800s) | `MosooLocker.initiateRateLimitUpdate` |
-| Large Withdrawal (>= 10 ETH) | 1 day (86,400s) | `MosooLocker.queueWithdrawal` |
+| Attester Authority Rotation | 2 days (172,800s) | `MosooLocker.proposeAttesterAuthority` / `executeAttesterAuthority` |
+| Guardian Authority Rotation | 2 days (172,800s) | `MosooLocker.proposeGuardian` / `executeGuardian` |
+| Quorum Threshold Modification | 2 days (172,800s) | `MosooLocker.proposeQuorum` / `executeQuorum` |
+| Daily Rate Limit Adjustment | 2 days (172,800s) | `MosooLocker.proposeDailyWithdrawalLimitETH` / `proposeDailyWithdrawalLimitERC20` |
+| Large Withdrawal (>= 10 ETH) | 1 day (86,400s) | Auto-queued by `MosooLocker.unlock*` (`queuedWithdrawalUnlockTime`) |
 
-### 4.1 Attester Committee Rotation Workflow
-1. Call `initiateAttesterUpdate(newAttesters, newCount)` from owner key.
-2. Event `AttesterUpdateInitiated` is emitted with unlock timestamp.
-3. During the 48-hour timelock window, the Guardian can inspect the transaction.
-4. After 48 hours, call `executeAttesterUpdate()`.
+### 4.1 Attester Authority Rotation Workflow
+1. Call `proposeAttesterAuthority(newAuthority)` from owner key.
+2. Event `AttesterAuthorityChangeProposed` is emitted with `unlockTimestamp` (`AUTHORITY_CHANGE_DELAY = 2 days`).
+3. During the 48-hour timelock window, the Guardian can inspect or cancel the pending proposal (`cancelPendingGovernance(0)`).
+4. After 48 hours, call `executeAttesterAuthority()`.
 
 ### 4.2 On-Chain Administrative Instructions on LEZ Runtime
 For on-chain configuration management on LEZ without redeploying code, the `LezRuntimeAdapter<S>` provides authenticated dispatch instructions protected by `admin_authority`:
@@ -150,14 +150,13 @@ When generating state attestations via `AttestStateArgs`:
 ### 7.1 Guardian Independent Veto
 The independent `Guardian` key can immediately cancel any queued withdrawal:
 ```solidity
-// Called by Guardian within 24 hours of queued large withdrawal
-mosooLocker.vetoWithdrawal(withdrawalId);
+// Called by Guardian or Owner within 24 hours of a queued large withdrawal
+mosooLocker.cancelQueuedWithdrawal(burnId);
 ```
-- Effect: Marks `isVetoed[withdrawalId] = true`.
+- Effect: Marks `cancelledBurns[burnId] = true` and deletes the queue entry.
 - Funds remain locked safely in the contract.
-- Timelock execution reverts with `WithdrawalVetoed()`.
+- Subsequent unlock attempts for that `burnId` revert with `BurnCancelled()`.
 
 ### 7.2 Emergency Bridge Pause
-- In `MosooLocker.sol`: Owner calls `pause()` to freeze all deposits and withdrawals immediately.
-- On LEZ runtime: Config authority calls `pause_bridge()` to reject `handle_attest_state` and consumer claim dispatch.
-- Re-enabling requires multisig approval and `unpause()`.
+- In `MosooLocker.sol`: Owner or Guardian calls `emergencyPause()` to freeze all deposits and withdrawals immediately (or `emergencyPauseToken(token)` in v5 source for single-asset isolation).
+- Re-enabling requires owner action via `setPaused(false)` (or `setTokenPaused(token, false)`). On LEZ consumers, trusted instance/locker bindings in `TrustedBridgeConfig` can also be rotated or unlisted administratively.
