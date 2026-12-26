@@ -15,11 +15,11 @@
     "tx3_finish_gas": 3740000
   },
   "measured_durations_ns": {
-    "final_exponentiation_ns": 424138,
-    "hash_to_g2_ns": 179184,
-    "miller_loop_ns": 794644,
-    "ssz_committee_merkleization_ns": 13066428,
-    "total_bls_verification_ns": 1397966
+    "final_exponentiation_ns": 420964,
+    "hash_to_g2_ns": 181140,
+    "miller_loop_ns": 790232,
+    "ssz_committee_merkleization_ns": 13377342,
+    "total_bls_verification_ns": 1392336
   },
   "timestamp_utc": 1792649000
 }

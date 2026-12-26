@@ -35,16 +35,38 @@ import ssl
 from pathlib import Path
 
 # ---------------------------------------------------------------------------
-# Try optional imports
+# Pure-Python Base58 (optional C-accelerated base58 fallback avoided; stdlib only)
 # ---------------------------------------------------------------------------
-import base58 as _b58_mod
+_B58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+_B58_INDEX = {c: i for i, c in enumerate(_B58_ALPHABET)}
+
 
 def b58decode(s):
-    return _b58_mod.b58decode(s)
+    if isinstance(s, bytes):
+        s = s.decode("ascii")
+    if not s:
+        return b""
+    leading_ones = len(s) - len(s.lstrip("1"))
+    n = 0
+    for ch in s:
+        idx = _B58_INDEX.get(ch)
+        if idx is None:
+            raise ValueError(f"invalid base58 character: {ch!r}")
+        n = n * 58 + idx
+    raw = n.to_bytes((n.bit_length() + 7) // 8, "big") if n > 0 else b""
+    return (b"\x00" * leading_ones) + raw
+
 
 def b58encode(b):
-    result = _b58_mod.b58encode(b)
-    return result.decode() if isinstance(result, bytes) else result
+    if not b:
+        return ""
+    leading_zeros = len(b) - len(b.lstrip(b"\x00"))
+    n = int.from_bytes(b, "big")
+    out = []
+    while n > 0:
+        n, r = divmod(n, 58)
+        out.append(_B58_ALPHABET[r])
+    return ("1" * leading_zeros) + "".join(reversed(out))
 
 # ---------------------------------------------------------------------------
 # Config
