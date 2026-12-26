@@ -4,9 +4,9 @@ Technical architecture, data structures, runtime execution model, and cryptograp
 
 ---
 
-## 1. Executive System Overview
+## 1. System Overview
 
-Mosoo is a trustless, modular state attestation protocol designed natively for the Logos Execution Zone. It enables LEZ smart contracts to trustlessly verify any past or present fact from Ethereum consensus and execution layers—including account balances, contract storage slots, and EIP-2718 typed transaction receipt event logs.
+Mosoo is a state attestation protocol built for the Logos Execution Zone. It enables LEZ smart contracts to verify facts from Ethereum consensus and execution layers—including account balances, contract storage slots, and EIP-2718 typed transaction receipt event logs.
 
 ```
 ┌─────────────────────────────────────────────────────────────────────────────┐

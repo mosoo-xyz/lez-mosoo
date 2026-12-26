@@ -70,7 +70,11 @@ fn test_cli_parser_and_fixture_loading() {
     let config_cli = Cli::try_parse_from(config_args).expect("Parse config");
     assert!(matches!(
         config_cli.command,
-        Commands::Config { chain_id: 1, instance: Some(ref s) } if s == "0x4242424242424242424242424242424242424242424242424242424242424242"
+        Commands::Config {
+            chain_id: 1,
+            instance: Some(ref s),
+            ..
+        } if s == "0x4242424242424242424242424242424242424242424242424242424242424242"
     ));
 
     let privacy_args = vec![
@@ -341,4 +345,23 @@ fn test_cli_rejects_zero_validators_malformed_owner_and_bad_block_root() {
     // 3. Invalid --trusted-block-root must fail closed even in demo verify-checkpoint mode
     let bad_root_res = run_verify_checkpoint(1, None, 15_433_728, Some("0x1234"), None, true);
     assert!(bad_root_res.is_err());
+
+    // 4. Config command accepts --sequencer-url for live LEZ v0.4.1 probe
+    let cfg_args = Cli::try_parse_from([
+        "mosoo",
+        "config",
+        "--chain-id",
+        "11155111",
+        "--sequencer-url",
+        "https://testnet.lez.logos.co",
+    ])
+    .expect("Parse config --sequencer-url");
+    assert!(matches!(
+        cfg_args.command,
+        Commands::Config {
+            chain_id: 11_155_111,
+            sequencer_url: Some(ref u),
+            ..
+        } if u == "https://testnet.lez.logos.co"
+    ));
 }

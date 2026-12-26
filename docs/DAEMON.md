@@ -3,7 +3,7 @@
 `mosoo-daemon` is a permissionless, headless consensus update service. It continuously monitors an Ethereum beacon node for new finalized headers and submits the corresponding 3-transaction BLS verification pipeline to the Logos Execution Zone (LEZ) Mosoo instance.
 
 > [!NOTE]
-> **Permissionless Design & v0.4 Target Boundary:** Anyone may run this daemon simultaneously. Multiple operators running in parallel is safe and encouraged — the LEZ attester program is fully idempotent, and the daemon's randomized jitter delay (1× to 2.5× the configured poll interval) dramatically reduces the probability of duplicate submission gas waste. Note that `mosoo-daemon` targets the unreleased LEZ `v0.4` JSON-RPC wire path (`lez_sendTransaction` against `MOSOO_PROGRAM_ID 0x01ab...`); for live public LEZ `v0.3.1` (`https://testnet.lez.logos.co`) Borsh transactions, use [`programs/mosoo-lez-v03-cli`](../programs/mosoo-lez-v03-cli/src/main.rs).
+> **Permissionless Design & v0.4.1 Support:** Anyone may run this daemon simultaneously — the LEZ program is idempotent, and randomized jitter delay (1x to 2.5x poll interval) avoids duplicate transaction bursts. `mosoo-daemon` supports LEZ `v0.4.1` JSON-RPC (`getZoneId`, `getLastBlockId`, `getFeeState`, `getAccountView`, `--lez-zone-id`, `--lez-rpc-mode`) as well as legacy test harnesses; for archival LEZ `v0.3.1` deployment scripts, see [`programs/mosoo-lez-v03-cli`](../programs/mosoo-lez-v03-cli/src/main.rs).
 
 ---
 
@@ -11,7 +11,7 @@
 
 | Requirement | Details |
 | :--- | :--- |
-| **Rust** | `1.88+` (`Cargo.lock` v4 + `icu_collections 2.3.0` requirement; `rustup default stable`) |
+| **Rust** | `1.94+` (`rustup default stable`, matching `risc0-zkvm =3.1.0`) |
 | **Ethereum Beacon Node** | Any Ethereum Beacon REST API-compatible node (Lodestar, Lighthouse, Prysm, Nimbus, Teku) |
 | **Ethereum Execution Node** | Any EL JSON-RPC endpoint (Geth, Erigon, Nethermind, or provider such as Infura / Alchemy) |
 | **LEZ Wallet** | A funded LEZ account for paying transaction gas (≈13.3M total LEZ gas / consensus update cycle) |
@@ -33,7 +33,9 @@ mosoo-daemon [OPTIONS]
 | `--eth-consensus-rpc <URL>` | `ETH_CONSENSUS_RPC` | `https://lodestar-sepolia.chainsafe.io` | *Devnet Fallback:* Direct Beacon Node REST API (offline bootstrap only) |
 | `--eth-execution-rpc <URL>` | `ETH_EXECUTION_RPC` | `https://rpc.sepolia.org` | *Devnet Fallback:* Execution Layer JSON-RPC (direct fallback) |
 | `--eth-chain-id <ID>` | `ETH_CHAIN_ID` | `11155111` | EIP-155 chain ID (`1` = Mainnet, `11155111` = Sepolia, `560048` = Hoodi, `17000` = Holesky) |
-| `--lez-rpc-url <URL>` | `LEZ_RPC_URL` | `http://127.0.0.1:8545` | LEZ JSON-RPC sequencer URL (target public v0.4 RPC once released upstream) |
+| `--lez-rpc-url <URL>` | `LEZ_RPC_URL` | `http://127.0.0.1:8545` | LEZ JSON-RPC sequencer URL |
+| `--lez-zone-id <HEX>` | `LEZ_ZONE_ID` | — | Optional pinned 32-byte `v0.4.1` `ZoneId` checked against `getZoneId` |
+| `--lez-rpc-mode <MODE>` | `LEZ_RPC_MODE` | `auto` | Protocol mode: `auto` (falls back to `v0.4.1` on `-32601`), `v04`, or `legacy` |
 | `--lez-private-key <HEX>` | `LEZ_PRIVATE_KEY` | — | Hex-encoded private key for gas payments |
 | `--poll-interval-secs <N>` | `POLL_INTERVAL_SECS` | `60` | Base polling interval in seconds |
 | `--log-format <FORMAT>` | `LOG_FORMAT` | `json` | Structured logs: `json` (production) or `pretty` |

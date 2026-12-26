@@ -1,0 +1,17 @@
+[package]
+name = "mosoo-lez-v04"
+version = "0.4.1"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+mosoo-core = { path = "../../mosoo-core" }
+alloy-primitives = { workspace = true }
+borsh = { workspace = true }
+bs58 = "0.5"
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+
+[dev-dependencies]
+hex = { workspace = true }

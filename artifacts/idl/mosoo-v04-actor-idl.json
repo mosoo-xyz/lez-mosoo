@@ -1,0 +1,76 @@
+{
+  "schema": "lez-actor-idl/v0.4.1",
+  "program": "mosoo_lc_v04",
+  "crate": "mosoo-lez-v04",
+  "entrypoint": "lee_core::actor_entrypoint!",
+  "zkvm": {
+    "risc0_zkvm": "=3.1.0",
+    "risc0_build": "3.0.7",
+    "risc0_binfmt": "3.0.6",
+    "risc0_zkos_v1compat": "2.2.3"
+  },
+  "pda_derivation": {
+    "prefix_ascii": "/LEE/v0.2/AccountId/PDA/",
+    "prefix_len": 32,
+    "seeds": [
+      { "name": "instance", "formula": "sha256(\"mosoo:v0.4:instance\" || zone_id || instance_id)" },
+      { "name": "job", "formula": "sha256(\"mosoo:v0.4:job\" || zone_id || instance_id || job_id)" },
+      { "name": "header", "formula": "sha256(\"mosoo:v0.4:header\" || zone_id || instance_id || slot_le8)" },
+      { "name": "tenant", "formula": "sha256(\"bridge_tenant\" || zone_id || tenant_id)" }
+    ]
+  },
+  "rpc_endpoints": [
+    "getZoneId",
+    "getLastBlockId",
+    "getFeeState",
+    "getAccount",
+    "getAccountView",
+    "getAccountBalance",
+    "getAccountsNonces",
+    "getProgramIds",
+    "getChannelId",
+    "getSequencerStatus",
+    "sendTransaction",
+    "getTransaction",
+    "getTransactionReceipt"
+  ],
+  "messages": [
+    {
+      "variant": "Init",
+      "target_actor": "instance_pda",
+      "emits_sync": ["RecordHeader -> header_pda (with instance_seed)"],
+      "events": ["InstanceInitialized"]
+    },
+    {
+      "variant": "Begin",
+      "target_actor": "instance_pda",
+      "emits_sync": ["OpenJob -> job_pda (with instance_seed)"],
+      "events": ["JobStep"]
+    },
+    {
+      "variant": "Miller",
+      "target_actor": "job_pda",
+      "events": ["JobStep"]
+    },
+    {
+      "variant": "Finish",
+      "target_actor": "job_pda",
+      "emits_sync": ["ApplyAdvance -> instance_pda (with job_seed)", "RecordHeader -> header_pda (with instance_seed)"],
+      "events": ["JobStep", "Advanced"]
+    },
+    {
+      "variant": "Attest",
+      "target_actor": "header_pda",
+      "emits_sync": ["ConsumerStatementDelivery -> consumer_actor (optional, with header_seed)"],
+      "events": ["StatementIssued"]
+    },
+    {
+      "variant": "RegisterTenant",
+      "target_actor": "tenant_pda"
+    },
+    {
+      "variant": "AuthorizeTenantScope",
+      "target_actor": "tenant_pda"
+    }
+  ]
+}

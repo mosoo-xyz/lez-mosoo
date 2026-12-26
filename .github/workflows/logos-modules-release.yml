@@ -18,7 +18,7 @@ permissions:
 jobs:
   package-and-release:
     name: Package SPEL Module for Logos Core Catalog
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -32,11 +32,12 @@ jobs:
         # Note: For deterministic RISC Zero zkVM ELF compilation (`riscv32im-risc0-zkvm-elf`),
         # see docker/Dockerfile.guest. Host `cargo build --release` builds native host libraries/binaries.
         run: |
-          cargo build --release -p mosoo-core -p mosoo-guest -p mosoo-cli
+          cargo build --release -p mosoo-core -p mosoo-guest -p mosoo-cli -p mosoo-lez-v04
 
-      - name: Validate SPEL Interface Conformance (Offline Sequencer Harness)
+      - name: Validate SPEL Interface & Actor Conformance
         run: |
           cargo test -p mosoo-core --test lez_v04_acceptance_tests
+          cargo test -p mosoo-lez-v04
 
       - name: Package Logos Module Artifacts
         run: |

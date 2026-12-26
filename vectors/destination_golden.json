@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "description": "Deterministic test vectors for HKDF destination binding, dual nullifiers, and EIP-712 signature recovery.",
+  "positive": {
+    "chain_id": 11155111,
+    "leaf_index": 42,
+    "secret_hex": "5f2a9c4e18b073d6a2f14c8890e3b7152c6d4a890f12e3456789abcdef012345",
+    "burn_secret_hex": "a1b2c3d4e5f60718293a4b5c6d7e8f90112233445566778899aabbccddeeff00",
+    "bridge_instance_hex": "52a0e23142834d7fd34215a14622015982d3c0b2e5c0252a74addf9bb6671bcb",
+    "verifying_contract_hex": "f94ea0f9ecbf5c0edb780f871552164ad68d14cd",
+    "refund_destination_hex": "b1df758aeff9e23b8049a807b188b9b67652b212",
+    "wallet_sig_hex": "3a7d1f9b0c2e4a685193b7d5f0e2c4a6890123456789abcdef0123456789abcd4123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef00",
+    "expected_destination_secret_hex": "d607f7cfe9f4279e19349d979a165cddc3982b916a02e5df3551678c24e1bbec",
+    "expected_destination_commitment_hex": "7a43a7bc123bbec52c40730103966bc79c544b7f893f289b1db7daec114c5853",
+    "expected_non_zero_scalar_be_hex": "b896dfc9c8520ed095b8f670970052b22aebbe167b8beb1d7918d2351b26f752",
+    "expected_lez_spend_nullifier_hex": "3df6d457db461550e09f1ad3837e705dc3f790a6f8e20054b018963cb5cc17e3",
+    "expected_evm_settlement_nullifier_hex": "c223671c343673240a0dbbdef35c26fdd614e7dcf34cd6e929808d101a80ea7e",
+    "expected_recovery_secret_hex": "411ae3d257adfe37afd20d34475009068a07289dea213b5c46f98c571fe1316f",
+    "expected_recovery_nullifier_secret_hex": "44f6213f1368c47b6bca382e65b425c095b1dbd5f4046ae670c76360cac07554"
+  },
+  "negative": {
+    "zero_secret_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+    "zero_instance_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+    "zero_contract_hex": "0000000000000000000000000000000000000000",
+    "high_s_sig_hex": "3a7d1f9b0c2e4a685193b7d5f0e2c4a6890123456789abcdef0123456789abcd7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a11b",
+    "invalid_v_sig_hex": "3a7d1f9b0c2e4a685193b7d5f0e2c4a6890123456789abcdef0123456789abcd4123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef1d"
+  }
+}

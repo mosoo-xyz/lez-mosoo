@@ -209,6 +209,99 @@ pub(crate) fn run_dry_run(chain_id: u64, update_file: Option<&str>) -> anyhow::R
     Ok(())
 }
 
+pub(crate) struct LezV04Telemetry {
+    pub zone_id_hex: String,
+    pub last_block_id: u64,
+    pub base_fee_exec: u64,
+    pub base_fee_stor: u64,
+    pub max_gas_exec: u64,
+}
+
+pub(crate) fn probe_lez_v04_zone_id(
+    http: &reqwest::blocking::Client,
+    rpc_url: &str,
+) -> anyhow::Result<Option<[u8; 32]>> {
+    let payload = serde_json::json!({
+        "jsonrpc": "2.0",
+        "method": "getZoneId",
+        "params": [],
+        "id": 90
+    });
+    let resp = http
+        .post(rpc_url)
+        .json(&payload)
+        .send()
+        .map_err(|e| anyhow::anyhow!("Failed connecting to LEZ RPC at {rpc_url}: {e}"))?;
+    if !resp.status().is_success() {
+        return Ok(None);
+    }
+    let val: serde_json::Value = crate::demo::read_json_bounded(resp, "getZoneId")?;
+    if val.pointer("/error/code").and_then(|v| v.as_i64()) == Some(-32601) {
+        return Ok(None);
+    }
+    if let Some(err) = val.get("error").filter(|v| !v.is_null()) {
+        anyhow::bail!("LEZ getZoneId error: {err}");
+    }
+    let hex_str = val
+        .get("result")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow::anyhow!("LEZ getZoneId missing hex result"))?;
+    let bytes = hex::decode(hex_str.trim_start_matches("0x"))
+        .map_err(|e| anyhow::anyhow!("Invalid LEZ getZoneId hex: {e}"))?;
+    if bytes.len() != 32 || bytes.iter().all(|&b| b == 0) {
+        anyhow::bail!("LEZ getZoneId must return 32 non-zero bytes");
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&bytes);
+    Ok(Some(out))
+}
+
+pub(crate) fn probe_lez_v04_telemetry(
+    http: &reqwest::blocking::Client,
+    rpc_url: &str,
+) -> anyhow::Result<Option<LezV04Telemetry>> {
+    let Some(zone_id) = probe_lez_v04_zone_id(http, rpc_url)? else {
+        return Ok(None);
+    };
+    let blk_resp = http
+        .post(rpc_url)
+        .json(&serde_json::json!({"jsonrpc":"2.0","method":"getLastBlockId","params":[],"id":91}))
+        .send()
+        .map_err(|e| anyhow::anyhow!("Failed querying getLastBlockId from {rpc_url}: {e}"))?;
+    let blk_json: serde_json::Value = crate::demo::read_json_bounded(blk_resp, "getLastBlockId")?;
+    let last_block_id = blk_json
+        .get("result")
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| anyhow::anyhow!("LEZ getLastBlockId missing numeric result"))?;
+
+    let fee_resp = http
+        .post(rpc_url)
+        .json(&serde_json::json!({"jsonrpc":"2.0","method":"getFeeState","params":[],"id":92}))
+        .send()
+        .map_err(|e| anyhow::anyhow!("Failed querying getFeeState from {rpc_url}: {e}"))?;
+    let fee_json: serde_json::Value = crate::demo::read_json_bounded(fee_resp, "getFeeState")?;
+    let fee_res = fee_json
+        .get("result")
+        .ok_or_else(|| anyhow::anyhow!("LEZ getFeeState missing result"))?;
+
+    Ok(Some(LezV04Telemetry {
+        zone_id_hex: format!("0x{}", hex::encode(zone_id)),
+        last_block_id,
+        base_fee_exec: fee_res
+            .get("base_fee_exec")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0),
+        base_fee_stor: fee_res
+            .get("base_fee_stor")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0),
+        max_gas_exec: fee_res
+            .get("max_gas_exec")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0),
+    }))
+}
+
 pub(crate) fn run_submit_update(
     chain_id: u64,
     update_file: Option<&str>,
@@ -287,12 +380,21 @@ pub(crate) fn run_submit_update(
         );
 
         let http = crate::demo::build_blocking_http_client(8)?;
+        let zone_binding = probe_lez_v04_zone_id(&http, lez_rpc).ok().flatten();
+        if let Some(zid) = zone_binding {
+            println!("    LEZ v0.4.1 Zone ID:  0x{}", hex::encode(zid));
+        }
 
         // Stage 1: BeginUpdate
         println!("[*] Step 1/3: Broadcasting BeginUpdate to {}...", lez_rpc);
         let tx1_digest = {
             let mut h = sha2::Sha256::new();
-            sha2::Digest::update(&mut h, b"lez_tx_v1");
+            if let Some(zid) = zone_binding {
+                sha2::Digest::update(&mut h, b"lez_tx_v04");
+                sha2::Digest::update(&mut h, zid);
+            } else {
+                sha2::Digest::update(&mut h, b"lez_tx_v1");
+            }
             sha2::Digest::update(&mut h, MOSOO_PROGRAM_ID);
             sha2::Digest::update(&mut h, b"begin_update");
             sha2::Digest::update(&mut h, chain_id.to_be_bytes());
@@ -460,7 +562,11 @@ pub(crate) fn run_submit_update(
     Ok(())
 }
 
-pub(crate) fn run_config(chain_id: u64, instance_query: Option<&str>) -> anyhow::Result<()> {
+pub(crate) fn run_config(
+    chain_id: u64,
+    instance_query: Option<&str>,
+    sequencer_url: Option<&str>,
+) -> anyhow::Result<()> {
     let (name, finality_slot, electra_slot, fulu_slot, gloas_slot) = match chain_id {
         1 => ("Ethereum Mainnet", 13_164_544, 11_649_024, 13_164_544, 0),
         11_155_111 => (
@@ -538,9 +644,24 @@ pub(crate) fn run_config(chain_id: u64, instance_query: Option<&str>) -> anyhow:
     println!("  MosooLocker v2 (Historical):0xEFEf6dA5f8690D6C1cE8EA83c19DFD72DE621B1b (Previous Commissioned v2)");
     println!("  MosooLocker v1 (Legacy):    0x74625D146B8d9413F3c3976B323d94A739be7856 (On-Chain Historical v1)");
     println!("  mosoo_lc (LEZ v0.3.1):      Co5EYuBRRS21wiawBQRXjMyEBUbbzquZM6LmNHYYo7Fg (Archived Pre-Reset)");
+    println!("  mosoo_lc_v04 (LEZ v0.4.1):  Actor entrypoint + getZoneId/getAccountView ready");
     println!("  ether-receiver (Local/Dev): 0x01ab35fda434bdfe7af601eabc14992b9ca807bc4ddfec46c896d81dc4961e1c (Not yet deployed on public LEZ)");
     println!("  erc20-receiver (Local/Dev): 0x02bc46aeb545cefe8ba702facb25003c0db908cd5eefcd57d907e92ed5072f2d (Not yet deployed on public LEZ)");
     println!();
+    if let Some(seq_url) = sequencer_url {
+        let http = crate::demo::build_blocking_http_client(10)?;
+        if let Some(t) = probe_lez_v04_telemetry(&http, seq_url)? {
+            println!("LEZ v0.4.1 Live Sequencer Telemetry ({}):", seq_url);
+            println!("  Zone ID:                    {}", t.zone_id_hex);
+            println!("  Last Block ID:              {}", t.last_block_id);
+            println!(
+                "  Base Fee (exec / stor):     {} / {}",
+                t.base_fee_exec, t.base_fee_stor
+            );
+            println!("  Max Gas Exec:               {}", t.max_gas_exec);
+            println!();
+        }
+    }
     println!("LEZ Execution Constraints:");
     println!("  Max Gas Per Transaction:    10,000,000 gas");
     println!("  Verification Split:         3 Transactions (Begin -> Miller -> Finish)");

@@ -1336,6 +1336,9 @@ pub(crate) fn run_attest(args: AttestArgs) -> anyhow::Result<()> {
                 anyhow::bail!("Cannot --broadcast while --dry-run or --demo is active");
             }
             let client = build_blocking_http_client(15)?;
+            let zone_binding = crate::consensus::probe_lez_v04_zone_id(&client, seq_url)
+                .ok()
+                .flatten();
             let rpc_payload = serde_json::json!({
                 "jsonrpc": "2.0",
                 "method": "lez_sendTransaction",
@@ -1343,6 +1346,7 @@ pub(crate) fn run_attest(args: AttestArgs) -> anyhow::Result<()> {
                     "to": format!("0x{}", hex::encode(MOSOO_PROGRAM_ID)),
                     "instruction": "attest_state",
                     "chain_id": args.chain_id,
+                    "zone_id": zone_binding.map(|z| format!("0x{}", hex::encode(z))),
                     "instance_pda": format!("0x{}", hex::encode(instance_pda)),
                     "header_pda": format!("0x{}", hex::encode(header_pda)),
                     "statement_id": format!("0x{}", hex::encode(statement.statement_id)),

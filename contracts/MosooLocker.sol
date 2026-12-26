@@ -7,8 +7,7 @@ pragma solidity ^0.8.20;
  *         connecting Ethereum (Mainnet / Sepolia / Holesky) and the Logos Execution Zone (LEZ).
  *
  * @dev Bridge Trust Model & Security Invariants:
- * 1. Inbound Bridge (Ethereum -> LEZ): 100% Trustless. Verified inside LEZ zkVM/runtime
- *    using Merkle-Patricia Trie proofs against Ethereum consensus sync committee roots (Logos RFP-021).
+ * 1. Inbound Bridge (Ethereum -> LEZ): Verified inside LEZ zkVM/runtime using Merkle-Patricia Trie proofs against Ethereum consensus sync committee roots (Logos RFP-021).
  * 2. Outbound Bridge (LEZ -> Ethereum): Witness-attested settlement and Groth16 ZK verification with multi-layered defense-in-depth:
  *    - Strict EIP-712 structured data and domain separation binding verifyingContract `address(this)`.
  *    - Replay protection via cryptographic `executedBurns[burnId]` nullifier registry.

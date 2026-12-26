@@ -1,0 +1,15 @@
+services:
+  verify:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    working_dir: /workspace
+    command: ["./scripts/docker-verify.sh"]
+
+  guest-elf:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.guest
+    profiles:
+      - guest
+    command: ["sha256sum", "/out/mosoo-guest"]

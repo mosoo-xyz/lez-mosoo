@@ -1,103 +1,110 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-echo "====================================================================="
-echo "  Mosoo: Complete Verification & Test Suite Runner (Logos RFP-021)   "
-echo "====================================================================="
+echo "Mosoo verification suite"
 
 echo ""
-echo "[1/18] Checking entire workspace compilation..."
+echo "[1/19] Checking workspace compilation..."
 cargo check --workspace
 
 echo ""
-echo "[2/18] Running all workspace Rust unit, integration & doc-tests (359 tests)..."
+echo "[2/19] Running workspace Rust unit, integration & doc-tests..."
 cargo test --workspace
 
 echo ""
-echo "[3/18] Running Two-Way Bridge End-to-End Integration Suite (25 tests)..."
+echo "[3/19] Running Two-Way Bridge integration suite..."
 cargo test --test two_way_bridge_tests
 
 echo ""
-echo "[4/18] Running Adversarial & Mutation Test Suite (50 tests, 42 attack vectors)..."
+echo "[4/19] Running Adversarial & Mutation test suite..."
 cargo test --test adversarial_mutation_tests
 
 echo ""
-echo "[5/18] Running Security Hardening & Boundary Suite (60 tests)..."
+echo "[5/19] Running Security Hardening suite..."
 cargo test --test security_hardening_tests
 
 echo ""
-echo "[6/18] Running Privacy & Zero-Correlation Test Suite (6 tests)..."
+echo "[6/19] Running Privacy & Zero-Correlation test suite..."
 cargo test --test privacy_and_correlation_tests
 
 echo ""
-echo "[7/18] Running Offline LEZ v0.4-Target Conformance Tests (4 tests)..."
+echo "[7/19] Running Offline LEZ v0.4 conformance suite..."
 cargo test --test lez_v04_acceptance_tests
 
 echo ""
-echo "[8/18] Running Offline Standalone LEZ Sequencer E2E Suite (4 tests)..."
+echo "[8/19] Running Offline LEZ sequencer E2E suite..."
 cargo test --test sequencer_e2e_tests
 
 echo ""
-echo "[9/18] Running Real Ethereum Beacon Chain Vector Tests (4 tests)..."
+echo "[9/19] Running Real Ethereum Beacon Chain vector tests..."
 cargo test --test real_chain_vectors_tests
 
 echo ""
-echo "[10/18] Running Daemon Operational Tests (20 tests)..."
+echo "[10/19] Running Daemon operational tests..."
 cargo test -p mosoo-daemon
 
 echo ""
-echo "[11/18] Running Live Empirical Benchmark Suite & Emitting JSON Artifact..."
+echo "[11/19] Running LEZ v0.4.1 actor model tests..."
+cargo test -p mosoo-lez-v04
+
+echo ""
+echo "[12/19] Running host benchmark suite..."
 cargo run -p mosoo-cli -- benchmarks
 
 echo ""
-echo "[12/18] Running Canonical Ethereum Fixture Verification..."
+echo "[13/19] Running canonical Ethereum fixture walkthrough..."
 cargo run -p mosoo-cli -- demo --mode fixture
 
 echo ""
-echo "[13/18] Running Clippy linter with zero warnings tolerance..."
+echo "[14/19] Running Clippy linter (-D warnings)..."
 cargo clippy --workspace --all-targets -- -D warnings
 
 echo ""
-echo "[14/18] Verifying code formatting..."
+echo "[15/19] Verifying formatting..."
 cargo fmt --all -- --check
 
 echo ""
-echo "[15/18] Verifying committed sequencer harness execution manifest..."
-if command -v python3 &>/dev/null; then
+echo "[16/19] Verifying sequencer harness execution manifest..."
+if command -v python3 >/dev/null 2>&1; then
     PY=python3
-elif command -v python &>/dev/null; then
+elif command -v python >/dev/null 2>&1; then
     PY=python
 else
-    echo "[-] Error: Python 3 is required for manifest verification, but neither python3 nor python was found." >&2
+    echo "[-] Python 3 is required for manifest verification." >&2
     exit 1
 fi
 "${PY}" scripts/verify-evidence.py
 
 echo ""
-echo "[16/18] Running Python subprocess evidence tamper-detection suite (8 mutations)..."
+echo "[17/19] Running evidence tamper-detection suite..."
 "${PY}" scripts/test-evidence-mutation.py
 
 echo ""
-echo "[17/18] Verifying Mosoo's own live LEZ v0.3.1 deployment & PDAs (Co5EYuBR...)..."
+echo "[18/19] Verifying LEZ archival artifacts and v0.4 deployer self-test..."
 "${PY}" scripts/verify-mosoo-lez.py --allow-offline
+"${PY}" scripts/lez_deploy.py --self-test
+
+if command -v node >/dev/null 2>&1; then
+    node --check scripts/deploy-locker.js
+    node --check scripts/deploy-zk-verifier.js
+    node --check scripts/deposit-eth.js
+fi
 
 echo ""
-echo "[18/18] Running Foundry Solidity EVM suite (contracts/test/, 46 tests)..."
+echo "[19/19] Running Foundry Solidity EVM suite..."
 FORGE_BIN=""
-if command -v forge &>/dev/null; then
+if command -v forge >/dev/null 2>&1; then
     FORGE_BIN="$(command -v forge)"
 elif [[ -x "${HOME}/.foundry/bin/forge" ]]; then
     FORGE_BIN="${HOME}/.foundry/bin/forge"
 fi
 if [[ -n "${FORGE_BIN}" ]]; then
     "${FORGE_BIN}" test -vvv
-    SUMMARY="  [SUCCESS] All 359 Rust + 46 Foundry = 405/405 checks passed!   "
+    SUMMARY="[PASS] Rust workspace, Python verifiers, JS scripts, and Foundry EVM suite passed."
 else
-    echo "[!] Warning: Foundry (forge) not found; skipping 46 Solidity tests (run in CI)." >&2
-    SUMMARY="  [SUCCESS] All 359 Rust + Python checks passed (Foundry skipped)!  "
+    echo "[!] Warning: Foundry (forge) not found; skipping Solidity tests (run in CI)." >&2
+    SUMMARY="[PASS] Rust workspace, Python verifiers, and JS scripts passed (Foundry skipped)."
 fi
 
 echo ""
-echo "====================================================================="
 echo "${SUMMARY}"
-echo "====================================================================="

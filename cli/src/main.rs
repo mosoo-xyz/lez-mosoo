@@ -10,7 +10,7 @@ use std::time::Duration;
 #[derive(Parser)]
 #[command(
     name = "mosoo",
-    about = "Trustless Ethereum State Attestation for the Logos Execution Zone (RFP-021)",
+    about = "Ethereum consensus light client and state attestation CLI for LEZ",
     version
 )]
 struct Cli {
@@ -125,6 +125,9 @@ enum Commands {
         /// Optional light-client instance ID or PDA (hex 0x...) to inspect on-chain instance configuration
         #[arg(long)]
         instance: Option<String>,
+        /// Optional LEZ v0.4.1 sequencer JSON-RPC URL to probe live getZoneId/getLastBlockId/getFeeState
+        #[arg(long)]
+        sequencer_url: Option<String>,
     },
     /// Independently verify a weak-subjectivity bootstrap checkpoint against consensus rules and public beacon data (RFP-021)
     VerifyCheckpoint {
@@ -154,15 +157,7 @@ enum Commands {
 }
 
 pub(crate) fn print_banner() {
-    println!("\x1b[1;36m");
-    println!(r#"  __  __  ___  ____   ___   ___  "#);
-    println!(r#" |  \/  |/ _ \/ ___| / _ \ / _ \ "#);
-    println!(r#" | |\/| | | | \___ \| | | | | | |"#);
-    println!(r#" | |  | | |_| |___) | |_| | |_| |"#);
-    println!(r#" |_|  |_|\___/|____/ \___/ \___/ "#);
-    println!("\x1b[0m");
-    println!("\x1b[1m Mosoo: Trustless Ethereum State Attestation for LEZ (RFP-021)\x1b[0m");
-    println!(" Ethereum consensus & state verification module \n");
+    println!("mosoo — Ethereum consensus & state attestation CLI (LEZ v0.4.1)\n");
 }
 
 pub(crate) fn sleep_step() {
@@ -235,7 +230,11 @@ fn main() -> anyhow::Result<()> {
             &lez_rpc,
             private_key.as_deref(),
         ),
-        Commands::Config { chain_id, instance } => run_config(chain_id, instance.as_deref()),
+        Commands::Config {
+            chain_id,
+            instance,
+            sequencer_url,
+        } => run_config(chain_id, instance.as_deref(), sequencer_url.as_deref()),
         Commands::VerifyCheckpoint {
             chain_id,
             bootstrap_file,

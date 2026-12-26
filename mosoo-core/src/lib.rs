@@ -9,11 +9,15 @@ pub mod error;
 pub mod inclusion;
 pub mod outbound_zk;
 pub mod predicate;
+pub mod recovery;
 pub mod spel;
+pub mod tenant;
 pub mod types;
 pub mod verifier;
 
 pub use error::MosooError;
 pub use outbound_zk::*;
+pub use recovery::*;
+pub use tenant::*;
 pub use types::*;
 pub use verifier::*;

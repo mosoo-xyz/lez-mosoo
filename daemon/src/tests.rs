@@ -97,6 +97,8 @@ fn test_logos_ethereum_core_proxy_url_derivation() {
         log_level: "info".to_string(),
         log_format: "pretty".to_string(),
         health_port: None,
+        lez_zone_id: None,
+        lez_rpc_mode: "auto".to_string(),
     };
 
     // Without Logos Core proxy: falls back to direct beacon node
@@ -213,6 +215,8 @@ fn test_daemon_url_construction_trailing_slash_normalization() {
         log_level: "info".to_string(),
         log_format: "json".to_string(),
         health_port: None,
+        lez_zone_id: None,
+        lez_rpc_mode: "auto".to_string(),
     };
     let cli_no_trailing = Cli {
         eth_consensus_rpc: "https://beacon.example.com".to_string(),
@@ -248,6 +252,8 @@ async fn test_daemon_submit_begin_requires_private_key() {
         log_level: "info".to_string(),
         log_format: "json".to_string(),
         health_port: None,
+        lez_zone_id: None,
+        lez_rpc_mode: "auto".to_string(),
     };
     let client = reqwest::Client::new();
     let update = synthesize_canonical_update();
@@ -530,6 +536,8 @@ async fn test_daemon_raw_private_key_never_sent_in_rpc_payload() {
         log_format: "json".to_string(),
         log_level: "info".to_string(),
         health_port: None,
+        lez_zone_id: None,
+        lez_rpc_mode: "auto".to_string(),
     };
 
     let signer: alloy::signers::local::PrivateKeySigner = dummy_privkey.parse().unwrap();
@@ -775,6 +783,8 @@ fn test_daemon_empty_proxy_fallback_strip_0x_and_multi_period_selection() {
         log_level: "info".to_string(),
         log_format: "json".to_string(),
         health_port: None,
+        lez_zone_id: None,
+        lez_rpc_mode: "auto".to_string(),
     };
     // Whitespace or empty LOGOS_ETHEREUM_CORE_RPC falls back to direct Beacon URL
     assert_eq!(
@@ -816,6 +826,8 @@ fn test_daemon_cli_debug_redacts_secrets_and_stale_updates_fail() {
         log_format: "json".to_string(),
         log_level: "info".to_string(),
         health_port: None,
+        lez_zone_id: None,
+        lez_rpc_mode: "auto".to_string(),
     };
 
     let dbg = format!("{cli:?}");
@@ -845,4 +857,32 @@ fn test_daemon_cli_debug_redacts_secrets_and_stale_updates_fail() {
     assert!(err
         .to_string()
         .contains("No light-client update available advancing beyond"));
+}
+
+#[test]
+fn test_daemon_v04_rpc_schema_and_instance_slot_decoding() {
+    let raw_fee =
+        r#"{"base_fee_exec":8,"base_fee_stor":8,"max_gas_exec":10000000,"max_gas_stor":1000000}"#;
+    let parsed: LezFeeState = serde_json::from_str(raw_fee).unwrap();
+    assert_eq!(parsed.base_fee_exec, 8);
+    assert_eq!(parsed.max_gas_exec, 10_000_000);
+
+    let err_payload = serde_json::json!({
+        "jsonrpc": "2.0",
+        "error": {"code": -32601, "message": "Method not found"},
+        "id": 1
+    });
+    assert!(is_rpc_method_not_found(&err_payload));
+
+    let mut encoded = Vec::new();
+    encoded.extend_from_slice(&[0x52u8; 32]);
+    encoded.extend_from_slice(&[0x11u8; 32]);
+    encoded.extend_from_slice(&1u64.to_le_bytes());
+    encoded.extend_from_slice(&[0x22u8; 32]);
+    encoded.extend_from_slice(&[0x33u8; 32]);
+    encoded.push(0u8);
+    encoded.extend_from_slice(&342u16.to_le_bytes());
+    encoded.extend_from_slice(&54_000u64.to_le_bytes());
+    encoded.extend_from_slice(&15_632_352u64.to_le_bytes());
+    assert_eq!(decode_v04_instance_slot(&encoded), Some(15_632_352));
 }

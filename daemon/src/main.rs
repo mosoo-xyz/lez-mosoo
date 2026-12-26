@@ -82,6 +82,14 @@ pub struct Cli {
     /// Optional HTTP port exposing /healthz, /readyz, and /metrics (disabled when unset).
     #[arg(long, env = "MOSOO_HEALTH_PORT")]
     pub health_port: Option<u16>,
+
+    /// Optional pinned LEZ v0.4.1 ZoneId hex (32 bytes) verified via `getZoneId`.
+    #[arg(long, env = "LEZ_ZONE_ID")]
+    pub lez_zone_id: Option<String>,
+
+    /// LEZ JSON-RPC protocol mode: "auto", "v04", or "legacy".
+    #[arg(long, env = "LEZ_RPC_MODE", default_value = "auto")]
+    pub lez_rpc_mode: String,
 }
 
 pub const MAX_DAEMON_HTTP_BYTES: usize = 16 * 1024 * 1024;
@@ -128,6 +136,8 @@ impl std::fmt::Debug for Cli {
             .field("log_format", &self.log_format)
             .field("log_level", &self.log_level)
             .field("health_port", &self.health_port)
+            .field("lez_zone_id", &self.lez_zone_id)
+            .field("lez_rpc_mode", &self.lez_rpc_mode)
             .finish()
     }
 }
@@ -527,17 +537,31 @@ pub struct OpenJobStatus {
     pub target_slot: u64,
 }
 
-pub async fn query_active_job(
+pub fn is_rpc_method_not_found(json: &serde_json::Value) -> bool {
+    json.pointer("/error/code").and_then(|v| v.as_i64()) == Some(-32601)
+}
+
+#[derive(Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct LezFeeState {
+    pub base_fee_exec: u64,
+    pub base_fee_stor: u64,
+    pub max_gas_exec: u64,
+    pub max_gas_stor: u64,
+}
+
+async fn post_lez_jsonrpc(
     cli: &Cli,
     client: &reqwest::Client,
-) -> anyhow::Result<Option<OpenJobStatus>> {
+    method: &str,
+    params: serde_json::Value,
+    id: u64,
+) -> anyhow::Result<serde_json::Value> {
     let payload = serde_json::json!({
         "jsonrpc": "2.0",
-        "method": "lez_getActiveJob",
-        "params": [cli.eth_chain_id],
-        "id": 10
+        "method": method,
+        "params": params,
+        "id": id
     });
-
     let resp = client
         .post(&cli.lez_rpc_url)
         .json(&payload)
@@ -545,22 +569,177 @@ pub async fn query_active_job(
         .await
         .map_err(|e| {
             anyhow::anyhow!(
-                "Network error querying active job from LEZ RPC {}: {}",
+                "LEZ endpoint unreachable at {}: {}",
                 redact_url(&cli.lez_rpc_url),
                 e
             )
         })?;
-
     if !resp.status().is_success() {
         anyhow::bail!(
-            "LEZ RPC returned HTTP {} when querying active job",
-            resp.status()
+            "LEZ endpoint returned HTTP {} on {}: {}",
+            resp.status(),
+            method,
+            redact_url(&cli.lez_rpc_url)
         );
     }
+    read_bounded_json(resp, &cli.lez_rpc_url).await
+}
 
-    let json: serde_json::Value = read_bounded_json(resp, &cli.lez_rpc_url).await?;
+pub async fn fetch_lez_zone_id(cli: &Cli, client: &reqwest::Client) -> anyhow::Result<[u8; 32]> {
+    let json = post_lez_jsonrpc(cli, client, "getZoneId", serde_json::json!([]), 11).await?;
+    if let Some(err) = json.get("error").filter(|v| !v.is_null()) {
+        anyhow::bail!("LEZ RPC returned error on getZoneId: {}", err);
+    }
+    let hex_str = json
+        .get("result")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow::anyhow!("Invalid string result from LEZ getZoneId: {:?}", json))?;
+    let actual = hex_to_32(hex_str)?;
+    if actual.iter().all(|&b| b == 0) {
+        anyhow::bail!("LEZ getZoneId returned all-zero zone_id");
+    }
+    if let Some(pinned) = cli
+        .lez_zone_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let expected = hex_to_32(pinned)?;
+        if actual != expected {
+            anyhow::bail!(
+                "LEZ getZoneId mismatch: expected 0x{}, got 0x{}",
+                hex::encode(expected),
+                hex::encode(actual)
+            );
+        }
+    }
+    Ok(actual)
+}
+
+pub async fn fetch_lez_last_block_id(cli: &Cli, client: &reqwest::Client) -> anyhow::Result<u64> {
+    let json = post_lez_jsonrpc(cli, client, "getLastBlockId", serde_json::json!([]), 12).await?;
+    if let Some(err) = json.get("error").filter(|v| !v.is_null()) {
+        anyhow::bail!("LEZ RPC returned error on getLastBlockId: {}", err);
+    }
+    json.get("result").and_then(|v| v.as_u64()).ok_or_else(|| {
+        anyhow::anyhow!("Invalid numeric result from LEZ getLastBlockId: {:?}", json)
+    })
+}
+
+pub async fn fetch_lez_fee_state(
+    cli: &Cli,
+    client: &reqwest::Client,
+) -> anyhow::Result<LezFeeState> {
+    let json = post_lez_jsonrpc(cli, client, "getFeeState", serde_json::json!([]), 13).await?;
+    if let Some(err) = json.get("error").filter(|v| !v.is_null()) {
+        anyhow::bail!("LEZ RPC returned error on getFeeState: {}", err);
+    }
+    let result = json
+        .get("result")
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("Missing result from LEZ getFeeState"))?;
+    serde_json::from_value(result)
+        .map_err(|e| anyhow::anyhow!("Invalid LEZ getFeeState payload: {e}"))
+}
+
+pub fn decode_v04_instance_slot(actor_bytes: &[u8]) -> Option<u64> {
+    // MosooInstanceState Borsh header before `current_slot`:
+    // zone_id(32) + instance_id(32) + chain_id(8) + checkpoint(32) + gvr(32) = 136 bytes
+    if actor_bytes.len() < 137 {
+        return None;
+    }
+    let mut offset = 136usize;
+    let has_net_cfg = *actor_bytes.get(offset)?;
+    offset += 1;
+    if has_net_cfg == 1 {
+        // chain_id(8) + gvr(32) + Option<[u8;32]>(1 or 33) + 7 * [u8;4](28)
+        let has_cp = *actor_bytes.get(offset + 40)?;
+        offset += 41 + if has_cp == 1 { 32 } else { 0 } + 28;
+    } else if has_net_cfg != 0 {
+        return None;
+    }
+    // min_participation(u16=2) + weak_subjectivity_window(u64=8) = 10 bytes before current_slot(u64=8)
+    offset += 10;
+    let slot_bytes: [u8; 8] = actor_bytes.get(offset..offset + 8)?.try_into().ok()?;
+    Some(u64::from_le_bytes(slot_bytes))
+}
+
+async fn fetch_v04_instance_slot(
+    cli: &Cli,
+    client: &reqwest::Client,
+    zone_id: &[u8; 32],
+) -> anyhow::Result<u64> {
+    let instance_id: [u8; 32] = {
+        let mut h = sha2::Sha256::new();
+        sha2::Digest::update(&mut h, b"mosoo_v04_instance:");
+        sha2::Digest::update(&mut h, cli.eth_chain_id.to_le_bytes());
+        sha2::Digest::finalize(h).into()
+    };
+    let seed: [u8; 32] = {
+        let mut h = sha2::Sha256::new();
+        sha2::Digest::update(&mut h, b"mosoo:v0.4:instance");
+        sha2::Digest::update(&mut h, zone_id);
+        sha2::Digest::update(&mut h, instance_id);
+        sha2::Digest::finalize(h).into()
+    };
+    let pda = mosoo_core::types::derive_lez_public_pda(&mosoo_core::types::MOSOO_PROGRAM_ID, &seed);
+    let inst_b58 = mosoo_core::types::encode_base58_bytes(&pda);
+    let prog_b58 = mosoo_core::types::encode_base58_bytes(&mosoo_core::types::MOSOO_PROGRAM_ID);
+    let json = post_lez_jsonrpc(
+        cli,
+        client,
+        "getAccountView",
+        serde_json::json!([{
+            "account_id": inst_b58,
+            "program_account_id": prog_b58
+        }]),
+        14,
+    )
+    .await?;
+    if let Some(err) = json.get("error").filter(|v| !v.is_null()) {
+        anyhow::bail!("LEZ RPC returned error on getAccountView: {}", err);
+    }
+    let Some(account) = json.get("result").filter(|v| !v.is_null()) else {
+        return Ok(0);
+    };
+    if let Some(bytes) = account
+        .pointer(&format!("/data/actor_states/{prog_b58}"))
+        .and_then(|v| v.as_array())
+        .and_then(|arr| {
+            arr.iter()
+                .map(|x| x.as_u64().and_then(|n| u8::try_from(n).ok()))
+                .collect::<Option<Vec<u8>>>()
+        })
+    {
+        return decode_v04_instance_slot(&bytes)
+            .ok_or_else(|| anyhow::anyhow!("Invalid MosooInstanceState bytes in getAccountView"));
+    }
+    Ok(0)
+}
+
+pub async fn query_active_job(
+    cli: &Cli,
+    client: &reqwest::Client,
+) -> anyhow::Result<Option<OpenJobStatus>> {
+    if cli.lez_rpc_mode.eq_ignore_ascii_case("v04") {
+        let _ = fetch_lez_zone_id(cli, client).await?;
+        return Ok(None);
+    }
+
+    let json = post_lez_jsonrpc(
+        cli,
+        client,
+        "lez_getActiveJob",
+        serde_json::json!([cli.eth_chain_id]),
+        10,
+    )
+    .await?;
 
     if let Some(err) = json.get("error").filter(|v| !v.is_null()) {
+        if cli.lez_rpc_mode.eq_ignore_ascii_case("auto") && is_rpc_method_not_found(&json) {
+            let _ = fetch_lez_zone_id(cli, client).await?;
+            return Ok(None);
+        }
         anyhow::bail!("LEZ RPC error on lez_getActiveJob: {}", err);
     }
 
@@ -766,37 +945,25 @@ struct SyncAggregateObj {
 
 /// Fetch current finalized slot tracked by the Mosoo instance on LEZ via JSON-RPC.
 pub async fn fetch_lez_head_slot(cli: &Cli, client: &reqwest::Client) -> anyhow::Result<u64> {
-    let payload = serde_json::json!({
-        "jsonrpc": "2.0",
-        "method": "lez_getInstanceSlot",
-        "params": [cli.eth_chain_id],
-        "id": 1
-    });
-
-    let resp = client
-        .post(&cli.lez_rpc_url)
-        .json(&payload)
-        .send()
-        .await
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "LEZ endpoint unreachable at {}: {}",
-                redact_url(&cli.lez_rpc_url),
-                e
-            )
-        })?;
-
-    if !resp.status().is_success() {
-        anyhow::bail!(
-            "LEZ endpoint returned HTTP {}: {}",
-            resp.status(),
-            redact_url(&cli.lez_rpc_url)
-        );
+    if cli.lez_rpc_mode.eq_ignore_ascii_case("v04") {
+        let zone_id = fetch_lez_zone_id(cli, client).await?;
+        return fetch_v04_instance_slot(cli, client, &zone_id).await;
     }
 
-    let json: serde_json::Value = read_bounded_json(resp, &cli.lez_rpc_url).await?;
+    let json = post_lez_jsonrpc(
+        cli,
+        client,
+        "lez_getInstanceSlot",
+        serde_json::json!([cli.eth_chain_id]),
+        1,
+    )
+    .await?;
 
     if let Some(err) = json.get("error").filter(|v| !v.is_null()) {
+        if cli.lez_rpc_mode.eq_ignore_ascii_case("auto") && is_rpc_method_not_found(&json) {
+            let zone_id = fetch_lez_zone_id(cli, client).await?;
+            return fetch_v04_instance_slot(cli, client, &zone_id).await;
+        }
         anyhow::bail!("LEZ RPC returned error for lez_getInstanceSlot: {}", err);
     }
 
@@ -1423,94 +1590,131 @@ fn hex_to_20(s: &str) -> anyhow::Result<[u8; 20]> {
 
 // Submissions to LEZ Sequencer
 
-pub async fn submit_begin(
+const MOSOO_LEZ_TARGET: &str = "0x01ab35fda434bdfe7af601eabc14992b9ca807bc4ddfec46c896d81dc4961e1c";
+
+fn load_lez_signer(
     cli: &Cli,
-    client: &reqwest::Client,
-    update: &LightClientUpdate,
-) -> anyhow::Result<u64> {
+    stage: &str,
+) -> anyhow::Result<alloy::signers::local::PrivateKeySigner> {
     let key = cli.lez_private_key.as_deref().ok_or_else(|| {
         anyhow::anyhow!("LEZ_PRIVATE_KEY is required to sign and submit consensus updates to LEZ")
     })?;
-
-    let signer: alloy::signers::local::PrivateKeySigner = key
-        .trim()
+    key.trim()
         .parse()
-        .map_err(|e| anyhow::anyhow!("Invalid LEZ_PRIVATE_KEY: {e}"))?;
+        .map_err(|e| anyhow::anyhow!("Invalid LEZ_PRIVATE_KEY for {stage}: {e}"))
+}
+
+async fn sign_and_send_lez_tx(
+    cli: &Cli,
+    client: &reqwest::Client,
+    instruction: &str,
+    extra_digest_bytes: &[u8],
+    extra_params: serde_json::Value,
+    rpc_id: u64,
+) -> anyhow::Result<serde_json::Value> {
+    let signer = load_lez_signer(cli, instruction)?;
     let sender_address = signer.address();
 
-    let update_json = serde_json::to_string(update)?;
-    let update_hex = format!("0x{}", hex::encode(update_json.as_bytes()));
+    let zone_binding = if let Some(pinned) = cli
+        .lez_zone_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(hex_to_32(pinned)?)
+    } else if cli.lez_rpc_mode.eq_ignore_ascii_case("v04") {
+        Some(fetch_lez_zone_id(cli, client).await?)
+    } else {
+        None
+    };
 
     let tx_digest = {
         let mut hasher = sha2::Sha256::new();
-        sha2::Digest::update(&mut hasher, b"lez_tx_v1");
-        sha2::Digest::update(
-            &mut hasher,
-            b"0x01ab35fda434bdfe7af601eabc14992b9ca807bc4ddfec46c896d81dc4961e1c",
-        );
-        sha2::Digest::update(&mut hasher, b"begin_update");
+        if let Some(zone_id) = zone_binding {
+            sha2::Digest::update(&mut hasher, b"lez_tx_v04");
+            sha2::Digest::update(&mut hasher, zone_id);
+        } else {
+            sha2::Digest::update(&mut hasher, b"lez_tx_v1");
+        }
+        sha2::Digest::update(&mut hasher, MOSOO_LEZ_TARGET.as_bytes());
+        sha2::Digest::update(&mut hasher, instruction.as_bytes());
         sha2::Digest::update(&mut hasher, cli.eth_chain_id.to_be_bytes());
-        sha2::Digest::update(&mut hasher, update_json.as_bytes());
+        sha2::Digest::update(&mut hasher, extra_digest_bytes);
         alloy::primitives::B256::from_slice(&sha2::Digest::finalize(hasher))
     };
 
     let sig = signer
         .sign_hash(&tx_digest)
         .await
-        .map_err(|e| anyhow::anyhow!("Local transaction signing failed for begin_update: {e}"))?;
+        .map_err(|e| anyhow::anyhow!("Local transaction signing failed for {instruction}: {e}"))?;
 
-    let payload = serde_json::json!({
-        "jsonrpc": "2.0",
-        "method": "lez_sendTransaction",
-        "params": [{
-            "to": "0x01ab35fda434bdfe7af601eabc14992b9ca807bc4ddfec46c896d81dc4961e1c",
-            "instruction": "begin_update",
-            "chain_id": cli.eth_chain_id,
-            "data": update_hex,
-            "from": format!("{:#x}", sender_address),
-            "signature": format!("0x{}", hex::encode(sig.as_bytes())),
-        }],
-        "id": 2
-    });
-
-    let resp = client
-        .post(&cli.lez_rpc_url)
-        .json(&payload)
-        .send()
-        .await
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "Failed to send begin_update to LEZ sequencer at {}: {}",
-                redact_url(&cli.lez_rpc_url),
-                e
-            )
-        })?;
-
-    if !resp.status().is_success() {
-        anyhow::bail!(
-            "LEZ sequencer returned HTTP {} on begin_update",
-            resp.status()
+    let mut body = match extra_params {
+        serde_json::Value::Object(map) => map,
+        _ => serde_json::Map::new(),
+    };
+    body.insert("to".to_string(), serde_json::json!(MOSOO_LEZ_TARGET));
+    body.insert("instruction".to_string(), serde_json::json!(instruction));
+    body.insert("chain_id".to_string(), serde_json::json!(cli.eth_chain_id));
+    if let Some(zone_id) = zone_binding {
+        body.insert(
+            "zone_id".to_string(),
+            serde_json::json!(format!("0x{}", hex::encode(zone_id))),
         );
     }
+    body.insert(
+        "from".to_string(),
+        serde_json::json!(format!("{:#x}", sender_address)),
+    );
+    body.insert(
+        "signature".to_string(),
+        serde_json::json!(format!("0x{}", hex::encode(sig.as_bytes()))),
+    );
 
-    let resp_json: serde_json::Value = read_bounded_json(resp, &cli.lez_rpc_url).await?;
+    let json = post_lez_jsonrpc(
+        cli,
+        client,
+        "lez_sendTransaction",
+        serde_json::Value::Array(vec![serde_json::Value::Object(body)]),
+        rpc_id,
+    )
+    .await?;
 
-    if let Some(err) = resp_json.get("error").filter(|v| !v.is_null()) {
+    if let Some(err) = json.get("error").filter(|v| !v.is_null()) {
         let err_str = err.to_string();
-        if err_str.contains("JobAlreadyOpen") || err_str.contains("already active") {
+        if instruction == "begin_update"
+            && (err_str.contains("JobAlreadyOpen") || err_str.contains("already active"))
+        {
             anyhow::bail!("JobAlreadyOpen");
         }
-        anyhow::bail!("LEZ RPC execution error on begin_update: {}", err);
+        anyhow::bail!("LEZ RPC execution error on {instruction}: {}", err);
     }
+    Ok(json)
+}
 
-    let job_nonce = resp_json
+pub async fn submit_begin(
+    cli: &Cli,
+    client: &reqwest::Client,
+    update: &LightClientUpdate,
+) -> anyhow::Result<u64> {
+    let update_json = serde_json::to_string(update)?;
+    let update_hex = format!("0x{}", hex::encode(update_json.as_bytes()));
+    let resp_json = sign_and_send_lez_tx(
+        cli,
+        client,
+        "begin_update",
+        update_json.as_bytes(),
+        serde_json::json!({ "data": update_hex }),
+        2,
+    )
+    .await?;
+
+    resp_json
         .get("result")
         .and_then(|r| r.get("job_nonce").or(Some(r)))
         .and_then(|v| v.as_u64())
         .ok_or_else(|| {
             anyhow::anyhow!("LEZ begin_update response missing valid numeric job_nonce in result")
-        })?;
-    Ok(job_nonce)
+        })
 }
 
 pub async fn submit_miller(
@@ -1518,73 +1722,15 @@ pub async fn submit_miller(
     client: &reqwest::Client,
     job_nonce: u64,
 ) -> anyhow::Result<()> {
-    let key = cli.lez_private_key.as_deref().ok_or_else(|| {
-        anyhow::anyhow!("LEZ_PRIVATE_KEY is required to sign and submit consensus updates to LEZ")
-    })?;
-
-    let signer: alloy::signers::local::PrivateKeySigner = key
-        .trim()
-        .parse()
-        .map_err(|e| anyhow::anyhow!("Invalid LEZ_PRIVATE_KEY: {e}"))?;
-    let sender_address = signer.address();
-
-    let tx_digest = {
-        let mut hasher = sha2::Sha256::new();
-        sha2::Digest::update(&mut hasher, b"lez_tx_v1");
-        sha2::Digest::update(
-            &mut hasher,
-            b"0x01ab35fda434bdfe7af601eabc14992b9ca807bc4ddfec46c896d81dc4961e1c",
-        );
-        sha2::Digest::update(&mut hasher, b"miller_update");
-        sha2::Digest::update(&mut hasher, cli.eth_chain_id.to_be_bytes());
-        sha2::Digest::update(&mut hasher, job_nonce.to_be_bytes());
-        alloy::primitives::B256::from_slice(&sha2::Digest::finalize(hasher))
-    };
-
-    let sig = signer
-        .sign_hash(&tx_digest)
-        .await
-        .map_err(|e| anyhow::anyhow!("Local transaction signing failed for miller_update: {e}"))?;
-
-    let payload = serde_json::json!({
-        "jsonrpc": "2.0",
-        "method": "lez_sendTransaction",
-        "params": [{
-            "to": "0x01ab35fda434bdfe7af601eabc14992b9ca807bc4ddfec46c896d81dc4961e1c",
-            "instruction": "miller_update",
-            "chain_id": cli.eth_chain_id,
-            "job_nonce": job_nonce,
-            "from": format!("{:#x}", sender_address),
-            "signature": format!("0x{}", hex::encode(sig.as_bytes())),
-        }],
-        "id": 3
-    });
-
-    let resp = client
-        .post(&cli.lez_rpc_url)
-        .json(&payload)
-        .send()
-        .await
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "Failed to send miller_update to LEZ sequencer at {}: {}",
-                redact_url(&cli.lez_rpc_url),
-                e
-            )
-        })?;
-
-    if !resp.status().is_success() {
-        anyhow::bail!(
-            "LEZ sequencer returned HTTP {} on miller_update",
-            resp.status()
-        );
-    }
-
-    let resp_json: serde_json::Value = read_bounded_json(resp, &cli.lez_rpc_url).await?;
-
-    if let Some(err) = resp_json.get("error").filter(|v| !v.is_null()) {
-        anyhow::bail!("LEZ RPC execution error on miller_update: {}", err);
-    }
+    let resp_json = sign_and_send_lez_tx(
+        cli,
+        client,
+        "miller_update",
+        &job_nonce.to_be_bytes(),
+        serde_json::json!({ "job_nonce": job_nonce }),
+        3,
+    )
+    .await?;
 
     let tx_hash = resp_json
         .get("result")
@@ -1599,73 +1745,15 @@ pub async fn submit_finish(
     client: &reqwest::Client,
     job_nonce: u64,
 ) -> anyhow::Result<()> {
-    let key = cli.lez_private_key.as_deref().ok_or_else(|| {
-        anyhow::anyhow!("LEZ_PRIVATE_KEY is required to sign and submit consensus updates to LEZ")
-    })?;
-
-    let signer: alloy::signers::local::PrivateKeySigner = key
-        .trim()
-        .parse()
-        .map_err(|e| anyhow::anyhow!("Invalid LEZ_PRIVATE_KEY: {e}"))?;
-    let sender_address = signer.address();
-
-    let tx_digest = {
-        let mut hasher = sha2::Sha256::new();
-        sha2::Digest::update(&mut hasher, b"lez_tx_v1");
-        sha2::Digest::update(
-            &mut hasher,
-            b"0x01ab35fda434bdfe7af601eabc14992b9ca807bc4ddfec46c896d81dc4961e1c",
-        );
-        sha2::Digest::update(&mut hasher, b"finish_update");
-        sha2::Digest::update(&mut hasher, cli.eth_chain_id.to_be_bytes());
-        sha2::Digest::update(&mut hasher, job_nonce.to_be_bytes());
-        alloy::primitives::B256::from_slice(&sha2::Digest::finalize(hasher))
-    };
-
-    let sig = signer
-        .sign_hash(&tx_digest)
-        .await
-        .map_err(|e| anyhow::anyhow!("Local transaction signing failed for finish_update: {e}"))?;
-
-    let payload = serde_json::json!({
-        "jsonrpc": "2.0",
-        "method": "lez_sendTransaction",
-        "params": [{
-            "to": "0x01ab35fda434bdfe7af601eabc14992b9ca807bc4ddfec46c896d81dc4961e1c",
-            "instruction": "finish_update",
-            "chain_id": cli.eth_chain_id,
-            "job_nonce": job_nonce,
-            "from": format!("{:#x}", sender_address),
-            "signature": format!("0x{}", hex::encode(sig.as_bytes())),
-        }],
-        "id": 4
-    });
-
-    let resp = client
-        .post(&cli.lez_rpc_url)
-        .json(&payload)
-        .send()
-        .await
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "Failed to send finish_update to LEZ sequencer at {}: {}",
-                redact_url(&cli.lez_rpc_url),
-                e
-            )
-        })?;
-
-    if !resp.status().is_success() {
-        anyhow::bail!(
-            "LEZ sequencer returned HTTP {} on finish_update",
-            resp.status()
-        );
-    }
-
-    let resp_json: serde_json::Value = read_bounded_json(resp, &cli.lez_rpc_url).await?;
-
-    if let Some(err) = resp_json.get("error").filter(|v| !v.is_null()) {
-        anyhow::bail!("LEZ RPC execution error on finish_update: {}", err);
-    }
+    let resp_json = sign_and_send_lez_tx(
+        cli,
+        client,
+        "finish_update",
+        &job_nonce.to_be_bytes(),
+        serde_json::json!({ "job_nonce": job_nonce }),
+        4,
+    )
+    .await?;
 
     let tx_hash = resp_json
         .get("result")

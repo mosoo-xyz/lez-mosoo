@@ -110,6 +110,38 @@ def get_fee_state():
     return rpc("getFeeState")["result"]
 
 
+def get_zone_id() -> str:
+    return rpc("getZoneId")["result"]
+
+
+def get_last_block_id() -> int:
+    return int(rpc("getLastBlockId")["result"])
+
+
+def get_sequencer_status():
+    return rpc("getSequencerStatus")["result"]
+
+
+def derive_public_pda(program_id_b58: str, seed32: bytes) -> str:
+    """Derives an LEZ v0.2/v0.4 public PDA matching lee_core::AccountId::for_public_pda."""
+    assert len(seed32) == 32, f"PDA seed must be 32 bytes, got {len(seed32)}"
+    prog_bytes = b58decode(program_id_b58)
+    assert len(prog_bytes) == 32, f"Program AccountId must be 32 bytes, got {len(prog_bytes)}"
+    pda_bytes = hashlib.sha256(PDA_ACCOUNT_ID_PREFIX + prog_bytes + seed32).digest()
+    return b58encode(pda_bytes)
+
+
+def probe_v04() -> dict:
+    """Queries live LEZ v0.4.1 JSON-RPC state without mutating state."""
+    return {
+        "rpc_url": RPC_URL,
+        "zone_id": get_zone_id(),
+        "last_block_id": get_last_block_id(),
+        "fee_state": get_fee_state(),
+        "status": get_sequencer_status(),
+    }
+
+
 def send_transaction(tx_b58: str) -> str:
     """Send a base58-encoded Borsh transaction. Returns tx hash hex."""
     r = rpc("sendTransaction", [tx_b58])
@@ -133,6 +165,7 @@ def wait_for_tx(tx_hash: str, timeout: int = 300) -> int | None:
 # secp256k1 x-only keys & BIP-340 Schnorr signing (matching LEE v0.3)
 # ---------------------------------------------------------------------------
 PUBLIC_ACCOUNT_ID_PREFIX = b"/LEE/v0.3/AccountId/Public/\x00\x00\x00\x00\x00"
+PDA_ACCOUNT_ID_PREFIX = b"/LEE/v0.2/AccountId/PDA/\x00\x00\x00\x00\x00\x00\x00\x00"
 PUBLIC_MESSAGE_PREFIX = b"/LEE/v0.3/Message/Public/\x00\x00\x00\x00\x00\x00\x00"
 
 _SECP_P = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F
@@ -591,7 +624,7 @@ def deploy_program(elf_path: Path, key: LezKey, payer_id: str, dry_run: bool = F
             print(f"    sent! hash={tx_hash}")
             block = wait_for_tx(tx_hash, timeout=120)
             if block:
-                print(f"    included in block {block} ✓")
+                print(f"    included in block {block} (ok)")
                 sent_txs.append({"kind": "header", "tx": tx_hash, "block": block})
                 break
             else:
@@ -636,8 +669,11 @@ def run_self_test() -> None:
         payer_nonce=1,
         fee_state={"base_fee_exec": 1, "base_fee_stor": 1, "height": 1},
     )
+    pda_a = derive_public_pda(PROGRAM_LOADER_ID, b"\x11" * 32)
+    pda_b = derive_public_pda(PROGRAM_LOADER_ID, b"\x22" * 32)
+    assert pda_a != pda_b and len(b58decode(pda_a)) == 32
     assert tx_bytes[0] == 0x00 and len(tx_hash) == 64
-    print(f"[OK] LEE v0.3 BIP-340 Schnorr + AccountId + tx encoding self-test passed ({payer_id[:12]}...)")
+    print(f"[OK] LEE v0.3/v0.4 Schnorr + AccountId + PDA + tx encoding self-test passed ({payer_id[:12]}...)")
 
 
 def main():
@@ -645,13 +681,18 @@ def main():
     parser.add_argument("--elf", help="Path to user ELF binary (or packed .bin)")
     parser.add_argument("--check-balance", action="store_true", help="Check payer balance and exit")
     parser.add_argument("--dry-run", action="store_true", help="Validate only, don't send txs")
-    parser.add_argument("--self-test", action="store_true", help="Run offline BIP-340 & AccountId self-test")
+    parser.add_argument("--self-test", action="store_true", help="Run offline BIP-340, AccountId & PDA self-test")
+    parser.add_argument("--probe-v04", action="store_true", help="Query live LEZ v0.4.1 getZoneId/getLastBlockId/getFeeState")
     parser.add_argument("--check-tx", help="Check if a tx hash is included")
     parser.add_argument("--decode-tx", help="Decode and show a live transaction by hash")
     args = parser.parse_args()
 
     if args.self_test:
         run_self_test()
+        return
+
+    if args.probe_v04:
+        print(json.dumps(probe_v04(), indent=2))
         return
 
     wallet = json.loads(WALLET_JSON.read_text())
@@ -665,10 +706,13 @@ def main():
     if args.check_balance:
         balance = get_balance(payer_id)
         fee_state = get_fee_state()
+        last_block = fee_state.get("height") or get_last_block_id()
+        zone_id = get_zone_id()
         nonce = get_nonce(payer_id)
+        print(f"  Zone ID      : {zone_id}")
         print(f"  Balance      : {balance:,} lepta ({balance / 1e6:.4f} LEZ)")
         print(f"  Nonce        : {nonce}")
-        print(f"  Block height : {fee_state['height']}")
+        print(f"  Block height : {last_block}")
         print(f"  Base fee exec: {fee_state['base_fee_exec']}")
         return
 
@@ -702,8 +746,9 @@ def main():
     # Pre-flight
     balance = get_balance(payer_id)
     fee_state = get_fee_state()
+    last_block = fee_state.get("height") or get_last_block_id()
     print(f"  Balance: {balance:,} lepta ({balance/1e6:.4f} LEZ)")
-    print(f"  Block  : {fee_state['height']}")
+    print(f"  Block  : {last_block}")
 
     if balance < 1_000_000 and not args.dry_run:
         print("[ERROR] Insufficient balance")

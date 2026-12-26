@@ -65,7 +65,7 @@ Instead of running a full EVM emulator, Mosoo uses direct Merkle-Patricia Trie (
   3. In-guest MPT receipt trie traversal, EIP-2718 decoding, and predicate evaluation engine (`mosoo-core/src/predicate.rs`).
   4. SPEL PDA state machine and deterministic nullifier derivation (`derive_statement_id_v2`).
 - **Audit Surface Impact:**
-  Reusing battle-tested Altair consensus models keeps the core light-client verification surface aligned with audited industry standards. The custom LEZ surface (3-tx intermediate state splitting, PDA nullifier registry, and MPT proofs) is isolated and covered by unit, security-hardening, and adversarial mutation suites plus offline deterministic sequencer harnesses.
+  Reusing existing Altair consensus models keeps the core light-client verification surface aligned with audited upstream specifications. The custom LEZ surface (3-tx intermediate state splitting, PDA nullifier registry, and MPT proofs) is isolated and covered by unit, security-hardening, and adversarial mutation suites plus offline deterministic sequencer harnesses.
 
 ---
 

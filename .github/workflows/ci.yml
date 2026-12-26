@@ -13,7 +13,7 @@ env:
 jobs:
   check-and-test:
     name: Test, Lint & Verify
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -61,8 +61,11 @@ jobs:
       - name: Run 6/6 Privacy & Zero-Correlation Tests
         run: cargo test --test privacy_and_correlation_tests --verbose
 
-      - name: Run 20 Daemon Operational Tests (Beacon Parsing, Jitter, Redaction, Health Endpoints)
+      - name: Run Daemon Operational Tests
         run: cargo test -p mosoo-daemon --verbose
+
+      - name: Run LEZ v0.4.1 Actor Model Tests (mosoo-lez-v04)
+        run: cargo test -p mosoo-lez-v04 --verbose
 
       - name: Execute Live Empirical Benchmark Suite & Emit JSON Artifact
         run: cargo run -p mosoo-cli -- benchmarks
@@ -70,13 +73,13 @@ jobs:
       - name: Execute Canonical Testnet Fixture Verification (Period 1884 & Gloas)
         run: cargo run -p mosoo-cli -- demo --mode fixture
 
-      - name: Build Reproducible zkVM Guest Binary (RISC0 Target riscv32im-risc0-zkvm-elf)
+      - name: Build Reproducible zkVM Guest Binary (RISC0 v3.1.0 riscv32im-risc0-zkvm-elf)
         run: |
           if ! command -v docker >/dev/null 2>&1; then
-            echo "[-] Error: Docker is mandatory in production CI for reproducible zkVM guest verification (fail-closed)."
+            echo "[-] Error: Docker is required in CI for reproducible zkVM guest verification."
             exit 1
           fi
-          echo "[+] Building reproducible zkVM ELF via docker/Dockerfile.guest..."
+          echo "[+] Building reproducible zkVM ELF via docker/Dockerfile.guest (risc0-zkvm =3.1.0)..."
           docker build --build-arg GITHUB_TOKEN="${{ secrets.GITHUB_TOKEN }}" -t mosoo-guest-builder -f docker/Dockerfile.guest .
           CONTAINER_ID=$(docker create mosoo-guest-builder)
           mkdir -p target/zkvm-elf
@@ -90,17 +93,31 @@ jobs:
           echo "Emitted zkVM ELF Size: $FILE_SIZE bytes"
           test -n "$DIGEST" || exit 1
 
-          # Verify guest binary integrity against container-generated sha256 (Build Reproducibility)
-          # Note: Public LEZ v0.4 testnet is unreleased upstream; Mosoo's live LEZ v0.3.1
-          # program (`mosoo_lc`) is deployed under `evidence/mosoo-testnet-v03/` while
-          # `mosoo-guest` awaits public LEZ v0.4 network launch.
           CONTAINER_SHA256=$(cat target/zkvm-elf/mosoo-guest.sha256 | awk '{print $1}')
           if [ "$DIGEST" != "$CONTAINER_SHA256" ]; then
             echo "[-] Error: Built ELF SHA-256 ($DIGEST) does not match exported container hash ($CONTAINER_SHA256)"
             exit 1
           fi
+          python3 - "$GUEST_ELF" <<'PY'
+import struct, sys
+data = open(sys.argv[1], "rb").read()
+assert data[:4] == b"\x7fELF", "not an ELF"
+e_machine, = struct.unpack_from("<H", data, 18)
+e_phoff, = struct.unpack_from("<I", data, 28)
+e_phentsize, e_phnum = struct.unpack_from("<HH", data, 42)
+assert e_machine == 243, f"expected EM_RISCV (243), got {e_machine}"
+pt_load = 0
+total_memsz = 0
+for i in range(e_phnum):
+    p_type, p_offset, p_vaddr, p_paddr, p_filesz, p_memsz, p_flags, p_align = struct.unpack_from("<8I", data, e_phoff + i * e_phentsize)
+    if p_type == 1:
+        pt_load += 1
+        total_memsz += p_memsz
+assert pt_load <= 8, f"PT_LOAD segments {pt_load} > 8 LEZ v0.4.1 cap"
+assert total_memsz <= 4 * 1024 * 1024, f"total memsz {total_memsz} exceeds 4 MiB"
+print(f"[+] ELF verified: EM_RISCV, PT_LOAD={pt_load}, memsz={total_memsz} bytes")
+PY
           echo "[+] Verified: Built Mosoo zkVM guest ELF matches container sha256 ($DIGEST)"
-          echo "[+] Diagnostic: Artifact archived for deterministic verification ahead of LEZ v0.4 deployment"
 
       - name: Install Foundry
         uses: foundry-rs/foundry-toolchain@v1
@@ -123,8 +140,12 @@ jobs:
           # 2. RUSTSEC-2025-0055: tracing-subscriber 0.2.25 (transitive risc0-zkvm -> ark-relations). Internal telemetry formatting only.
           cargo audit --ignore RUSTSEC-2026-0387 --ignore RUSTSEC-2025-0055
 
-      - name: Verify committed execution evidence manifest and run tamper-detection mutation suites
+      - name: Verify committed execution evidence manifest, mutation suites, and deploy helpers
         run: |
           python3 scripts/verify-evidence.py --manifest evidence/sequencer-harness-v04/run.tsv
           python3 scripts/test-evidence-mutation.py
           python3 scripts/verify-mosoo-lez.py --allow-offline
+          python3 scripts/lez_deploy.py --self-test
+          node --check scripts/deploy-locker.js
+          node --check scripts/deploy-zk-verifier.js
+          node --check scripts/deposit-eth.js

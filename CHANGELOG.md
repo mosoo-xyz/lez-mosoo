@@ -5,6 +5,18 @@ All notable changes to the Mosoo project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.1] - 2026-12-26
+
+### Added
+- **LEZ `v0.4.1` Actor Runtime Crate (`programs/mosoo-lez-v04/`, `artifacts/idl/mosoo-v04-actor-idl.json`)**: Workspace crate implementing `ReceiveInput`, `Response`, `SyncMessage`, `PdaSeed`, `AccountId::for_public_pda` (`b"/LEE/v0.2/AccountId/PDA/\x00\x00\x00\x00\x00\x00\x00\x00"`), `zone_id` binding, optimistic concurrency lock in `ApplyAdvance`, synchronous consumer `ConsumerStatementDelivery`, tenant scope checks, and deterministic `ActorLedger` simulation tests against real Ethereum Mainnet Fulu vectors.
+- **Recovery & Multi-Tenant Modules (`mosoo-core/src/{recovery,tenant}.rs`, `vectors/destination_golden.json`)**: Added RFC-2104 HMAC / RFC-5869 HKDF-SHA256 destination binding, LEZ/EVM dual-nullifier separation, EIP-2 low-`s` EIP-712 `HMAC-SHA512` seed recovery with deterministic test vectors, isolated `BridgeTenantConfig` PDAs, 64-slot finality floors, fixed-denomination fee splits, and 24-hour dual-sided rolling volume caps.
+- **LEZ `v0.4.1` JSON-RPC Client & Deploy Tooling**: Added `getZoneId`, `getLastBlockId`, `getFeeState`, and `getAccountView` support across `mosoo-daemon`, `mosoo-cli` (`config --sequencer-url`), and `scripts/lez_deploy.py` (`--probe-v04` + fixed `v0.4.1` `getFeeState` handling).
+- **Sepolia `RiscZeroVerifierRouter` Tooling & Turnkey Container Harness**: Added `scripts/deploy-zk-verifier.js` targeting Sepolia `RiscZeroVerifierRouter` (`0x925d8331ddc0a1F0d96E68CF073DFE1d92b69187`), recorded official Sepolia v3.1.0/v3.2.0 verifier addresses in `contracts/deployments/sepolia.json`, added `MockRiscZeroRouterV31` selector dispatch tests (`47` Foundry checks), resynced `contracts/artifacts/`, and added root `Dockerfile`, `docker-compose.yml`, and `scripts/docker-verify.sh`.
+
+### Changed
+- **RISC Zero `3.1.0` Alignment**: Pinned `risc0-zkvm = "=3.1.0"` and `risc0-build = "3.0.7"` in `Cargo.toml` and updated `docker/Dockerfile.guest` (`ubuntu:24.04`, `RUST_VERSION=1.94.0`) to match `logos-execution-zone v0.4.1` and resolve `GHSA-g6qg-9j8p-7j87`.
+- **Shared LEZ PDA & Base58 Helpers**: Consolidated `derive_lez_public_pda` and `encode_base58_bytes` inside `mosoo-core/src/types.rs` across workspace crates and updated verification counts (`369` Rust workspace tests + `47` Foundry EVM tests).
+
 ## [0.4.0] - 2026-10-29
 
 ### Added

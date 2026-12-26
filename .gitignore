@@ -35,6 +35,7 @@ Thumbs.db
 
 # Python
 __pycache__/
+**/__pycache__/
 *.pyc
 
 # Benchmark output (keep the docs, not raw dumps)

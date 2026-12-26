@@ -156,6 +156,49 @@ pub fn derive_bridge_config_pda() -> [u8; 32] {
     sha2::Digest::finalize(h).into()
 }
 
+/// Official LEZ v0.2/v0.4 public Program-Derived Account prefix (`lee_core::account::AccountId::for_public_pda`).
+pub const LEZ_V02_PDA_PREFIX: &[u8; 32] =
+    b"/LEE/v0.2/AccountId/PDA/\x00\x00\x00\x00\x00\x00\x00\x00";
+
+/// Derives an LEZ public PDA matching `lee_core::account::AccountId::for_public_pda`.
+pub fn derive_lez_public_pda(program_id: &[u8; 32], seed: &[u8; 32]) -> [u8; 32] {
+    let mut buf = [0u8; 96];
+    buf[0..32].copy_from_slice(LEZ_V02_PDA_PREFIX);
+    buf[32..64].copy_from_slice(program_id);
+    buf[64..96].copy_from_slice(seed);
+    sha2::Sha256::digest(buf).into()
+}
+
+/// Encodes arbitrary bytes in canonical Bitcoin/LEZ Base58 alphabet.
+pub fn encode_base58_bytes(input: &[u8]) -> String {
+    const ALPHABET: &[u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+    if input.is_empty() {
+        return String::new();
+    }
+    let zeros = input.iter().take_while(|&&b| b == 0).count();
+    let mut digits = Vec::with_capacity(input.len() * 138 / 100 + 1);
+    for &byte in input {
+        let mut carry = u32::from(byte);
+        for d in &mut digits {
+            carry += u32::from(*d) << 8;
+            *d = (carry % 58) as u8;
+            carry /= 58;
+        }
+        while carry > 0 {
+            digits.push((carry % 58) as u8);
+            carry /= 58;
+        }
+    }
+    let mut out = String::with_capacity(zeros + digits.len());
+    for _ in 0..zeros {
+        out.push('1');
+    }
+    for &d in digits.iter().rev() {
+        out.push(ALPHABET[usize::from(d)] as char);
+    }
+    out
+}
+
 /// Errors encountered during program-owned configuration loading and verification.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ConfigError {

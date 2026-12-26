@@ -4,6 +4,25 @@ pragma solidity ^0.8.20;
 import "./MosooLocker.t.sol";
 import "../MosooZkBurnVerifier.sol";
 
+/// @dev Simulates RISC Zero `RiscZeroVerifierRouter` 4-byte selector routing (v3.1.0 = 0xe71e6620).
+contract MockRiscZeroRouterV31 is IRiscZeroVerifier {
+    bytes4 public constant SELECTOR_V3_1_0 = 0xe71e6620;
+    error UnsupportedSelector(bytes4 selector);
+    error InvalidRouterSeal();
+
+    function expectedRoutedSeal(bytes32 imageId, bytes32 journalDigest) external pure returns (bytes memory) {
+        return abi.encodePacked(SELECTOR_V3_1_0, keccak256(abi.encode(imageId, journalDigest)));
+    }
+
+    function verify(bytes calldata seal, bytes32 imageId, bytes32 journalDigest) external pure override {
+        if (seal.length != 36) revert InvalidRouterSeal();
+        bytes4 sel = bytes4(seal[:4]);
+        if (sel != SELECTOR_V3_1_0) revert UnsupportedSelector(sel);
+        bytes32 expected = keccak256(abi.encode(imageId, journalDigest));
+        if (bytes32(seal[4:36]) != expected) revert InvalidRouterSeal();
+    }
+}
+
 /// @dev Cryptographically binds (imageId, sha256(journal)) so any 1-bit flip in seal,
 ///      imageId, or journal reverts inside tests.
 contract MockRiscZeroVerifier is IRiscZeroVerifier {
@@ -789,5 +808,60 @@ contract MosooZkBurnVerifierTest is Test {
         } catch (bytes memory err) {
             assertEq(uint256(uint32(bytes4(err))), uint256(uint32(MosooZkBurnVerifier.InvalidJournalPadding.selector)), "expected state InvalidJournalPadding");
         }
+    }
+
+    function test_risc0_v3_1_0_router_selector_routing_and_rejection() public {
+        MockRiscZeroRouterV31 router = new MockRiscZeroRouterV31();
+        MosooLocker routerLocker = new MosooLocker(attester1, guardian, address(0));
+        address[] memory emptyCommittee = new address[](0);
+        MosooZkBurnVerifier routedVerifier = new MosooZkBurnVerifier(
+            address(router),
+            OUTBOUND_IMAGE_ID,
+            STATE_IMAGE_ID,
+            address(routerLocker),
+            SOURCE_INSTANCE,
+            GENESIS_ROOT,
+            GENESIS_SLOT,
+            true,
+            emptyCommittee,
+            0
+        );
+        routerLocker.setZkBurnVerifier(address(routedVerifier));
+        routerLocker.setStandardDenomination(0.01 ether, true);
+        routerLocker.depositShieldedETH{value: 0.01 ether}(keccak256("router_commitment_v31"));
+
+        bytes32 nullifier = keccak256("router_burn_nullifier_v31");
+        bytes memory journal = _encodeBurnJournal(
+            block.chainid,
+            address(routerLocker),
+            SOURCE_INSTANCE,
+            GENESIS_ROOT,
+            nullifier,
+            address(0),
+            user,
+            0.01 ether,
+            GENESIS_SLOT
+        );
+        bytes memory goodSeal = router.expectedRoutedSeal(OUTBOUND_IMAGE_ID, sha256(journal));
+
+        // Legacy v3.0 selector must revert through router before touching funds.
+        bytes memory stoppedSelectorSeal = abi.encodePacked(
+            bytes4(0x2a098664),
+            keccak256(abi.encode(OUTBOUND_IMAGE_ID, sha256(journal)))
+        );
+        try routerLocker.unlockShieldedWithZkProof(stoppedSelectorSeal, journal) {
+            revert("unsupported router selector MUST revert");
+        } catch (bytes memory err) {
+            assertEq(
+                uint256(uint32(bytes4(err))),
+                uint256(uint32(MockRiscZeroRouterV31.UnsupportedSelector.selector)),
+                "expected UnsupportedSelector"
+            );
+        }
+
+        uint256 balBefore = user.balance;
+        routerLocker.unlockShieldedWithZkProof(goodSeal, journal);
+        assertEq(user.balance - balBefore, 0.01 ether, "v3.1.0 selector unlock must settle");
+        assertTrue(routerLocker.executedBurns(nullifier), "nullifier must be marked executed");
     }
 }

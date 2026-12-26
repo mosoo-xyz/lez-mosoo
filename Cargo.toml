@@ -7,14 +7,16 @@ members = [
     "consumers/erc20-receiver",
     "consumers/ether-receiver",
     "cli",
+    "programs/mosoo-lez-v04",
 ]
 
 # Shared dependency versions across all crates in this workspace
 [workspace.dependencies]
 
 # RISC Zero zkVM
-risc0-zkvm       = { version = "1.0", features = ["std"] }
-risc0-build      = "1.0"
+risc0-zkvm       = { version = "=3.1.0", default-features = false, features = ["std"] }
+risc0-build      = "3.0.7"
+borsh            = { version = "1.5", features = ["derive"] }
 
 # Cryptography
 blst             = "0.3"
@@ -58,8 +60,7 @@ rand             = "0.8"
 opt-level = 3
 lto       = true
 
-# RISC0 guest programs ke liye optimized profile
+# Size-optimized profile for RISC Zero guest builds
 [profile.guest-release]
 inherits  = "release"
 opt-level = "z"   # size-optimize for zkVM image
-panic     = "abort"

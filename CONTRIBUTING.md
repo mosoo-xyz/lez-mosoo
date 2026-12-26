@@ -6,7 +6,7 @@ Thank you for your interest in contributing to Mosoo.
 
 ### Prerequisites
 
-- Rust 1.88+ (`rustup default stable`, required by `Cargo.lock` v4 and `icu_collections 2.3.0`)
+- Rust 1.94+ (`rustup default stable`, matching `logos-execution-zone` v0.4.1 and `risc0-zkvm =3.1.0`)
 - Git
 
 ### Building and Testing

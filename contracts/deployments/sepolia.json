@@ -73,5 +73,13 @@
     "deposit1Tx": "0x743aea2f88e9c0d7fc8e3eeb55cddb1760d34e2714cd015afed2fac437945882",
     "deposit3Tx": "0x6ecddbdd03284e4053a9fd957ebf611b188f9a67a2173a8b6b55844e0bcc8913"
   },
+  "riscZeroSepolia": {
+    "verifierRouter": "0x925d8331ddc0a1F0d96E68CF073DFE1d92b69187",
+    "groth16VerifierV3_1_0": "0x8c915b5071206C6E328BC18529586c513408aB3b",
+    "selectorV3_1_0": "0xe71e6620",
+    "groth16VerifierV3_2_0": "0x1C41Bfb0C782a517B68ac7aD6e737aFE3f85d7d3",
+    "selectorV3_2_0": "0x73c457ba",
+    "note": "Official RISC Zero Ethereum Sepolia verifier contracts; scripts/deploy-zk-verifier.js targets verifierRouter for RiscZero v3.1.0 selector routing."
+  },
   "notes": "Hardened MosooLocker v4 on Sepolia with M-01 payload-bound large withdrawal queue, M-02 irreversible post-commissioning privacy flags, M-08 ERC-20 large-withdrawal 24h queue, 2-of-2 quorum, legacy retirement, and live DepositCommitted + UnlockedShieldedETH roundtrip."
 }
