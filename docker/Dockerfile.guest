@@ -42,6 +42,7 @@ COPY methods/ methods/
 COPY daemon/ daemon/
 COPY consumers/ consumers/
 COPY cli/ cli/
+COPY programs/mosoo-lez-v04/ programs/mosoo-lez-v04/
 
 # Build guest binary deterministically with RISC0 guest compiler flags (no nested Docker)
 RUN CC_riscv32im_risc0_zkvm_elf=/root/.risc0/cpp/bin/riscv32-unknown-elf-gcc \

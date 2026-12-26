@@ -98,25 +98,7 @@ jobs:
             echo "[-] Error: Built ELF SHA-256 ($DIGEST) does not match exported container hash ($CONTAINER_SHA256)"
             exit 1
           fi
-          python3 - "$GUEST_ELF" <<'PY'
-import struct, sys
-data = open(sys.argv[1], "rb").read()
-assert data[:4] == b"\x7fELF", "not an ELF"
-e_machine, = struct.unpack_from("<H", data, 18)
-e_phoff, = struct.unpack_from("<I", data, 28)
-e_phentsize, e_phnum = struct.unpack_from("<HH", data, 42)
-assert e_machine == 243, f"expected EM_RISCV (243), got {e_machine}"
-pt_load = 0
-total_memsz = 0
-for i in range(e_phnum):
-    p_type, p_offset, p_vaddr, p_paddr, p_filesz, p_memsz, p_flags, p_align = struct.unpack_from("<8I", data, e_phoff + i * e_phentsize)
-    if p_type == 1:
-        pt_load += 1
-        total_memsz += p_memsz
-assert pt_load <= 8, f"PT_LOAD segments {pt_load} > 8 LEZ v0.4.1 cap"
-assert total_memsz <= 4 * 1024 * 1024, f"total memsz {total_memsz} exceeds 4 MiB"
-print(f"[+] ELF verified: EM_RISCV, PT_LOAD={pt_load}, memsz={total_memsz} bytes")
-PY
+          python3 -c 'import struct, sys; data = open(sys.argv[1], "rb").read(); assert data[:4] == b"\x7fELF", "not an ELF"; (e_machine,) = struct.unpack_from("<H", data, 18); (e_phoff,) = struct.unpack_from("<I", data, 28); e_phentsize, e_phnum = struct.unpack_from("<HH", data, 42); assert e_machine == 243, f"expected EM_RISCV (243), got {e_machine}"; phs = [struct.unpack_from("<8I", data, e_phoff + i * e_phentsize) for i in range(e_phnum)]; pt_load = sum(1 for p in phs if p[0] == 1); total_memsz = sum(p[5] for p in phs if p[0] == 1); assert pt_load <= 8, f"PT_LOAD segments {pt_load} > 8 LEZ v0.4.1 cap"; assert total_memsz <= 4 * 1024 * 1024, f"total memsz {total_memsz} exceeds 4 MiB"; print(f"[+] ELF verified: EM_RISCV, PT_LOAD={pt_load}, memsz={total_memsz} bytes")' "$GUEST_ELF"
           echo "[+] Verified: Built Mosoo zkVM guest ELF matches container sha256 ($DIGEST)"
 
       - name: Install Foundry
