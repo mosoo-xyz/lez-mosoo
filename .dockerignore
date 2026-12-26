@@ -1,9 +1,11 @@
 target/
+**/target/
 .git/
 contracts/out/
 contracts/cache/
+contracts/deployments/*.local.json
+contracts/deployments/lez_wallet.json
+.env
 node_modules/
-evidence/
-vectors/
-artifacts/
-programs/
+**/__pycache__/
+scratch/
